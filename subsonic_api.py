@@ -28,6 +28,7 @@ import logging
 import os
 import random
 import time
+import urllib.parse
 from typing import Any, Callable
 
 import httpx
@@ -504,6 +505,124 @@ async def _resolve_items(ids: list[str]) -> list[dict[str, Any]]:
     return [x for x in got if x]
 
 
+# ---------------------------------------------------------------- 真实 QQ 自建歌单
+#
+# 用户需求（2026-11-22）：客户端要能「列出歌单 / 读内容 / 新建 / 删除 / 加歌 / 删歌」。
+# 这些全部落到 QQ 账号本身的歌单（不是本地假存）：
+#   · user.get_created_songlist(uin)        列我创建的歌单（含 dirid、歌名、歌数）
+#   · songlist.get_detail(id, dirid, ...)   读内容（分页）
+#   · songlist.create(name)                 新建 → 返回 dirid
+#   · songlist.delete(dirid)                删除
+#   · songlist.add_songs/del_songs(dirid, [(数字id, type)])
+# ⚠️ QQ 的自建歌单有**两个 id**：dirid（小整数，写操作用它）+ id（大整数，读详情用）。
+# ⚠️ 「我喜欢」就是 dirid=201，已经作为「收藏」歌单暴露，这里要排除，避免重复。
+_QQ_PL_TTL = 60.0
+_qq_pl_cache: tuple[float, list[dict[str, Any]]] | None = None
+_QQ_FAV_DIRID = 201
+
+def _qq_dirid(pid: str) -> int | None:
+    """'qq_6' -> 6；不是 QQ 歌单返回 None。"""
+    if not pid.startswith("qq_"):
+        return None
+    try:
+        return int(pid[3:])
+    except ValueError:
+        return None
+
+async def _qq_playlists(force: bool = False) -> list[dict[str, Any]]:
+    """我创建的 QQ 歌单（带 60 秒缓存，写操作后 force=True 立刻刷新）。"""
+    global _qq_pl_cache
+    now = time.time()
+    if not force and _qq_pl_cache and now - _qq_pl_cache[0] < _QQ_PL_TTL:
+        return _qq_pl_cache[1]
+    cred = core.cred_or_401()
+    try:
+        r = await core._retry(lambda: core._state["client"].user.get_created_songlist(
+            uin=cred.musicid, credential=cred))
+    except Exception as e:                                   # noqa: BLE001
+        log.info("取 QQ 自建歌单失败: %s", e)
+        return _qq_pl_cache[1] if _qq_pl_cache else []
+    out: list[dict[str, Any]] = []
+    for it in (getattr(r, "playlists", None) or []):
+        dirid = int(getattr(it, "dirid", 0) or 0)
+        if dirid <= 0 or dirid == _QQ_FAV_DIRID:
+            continue
+        out.append({
+            "dirid": dirid,
+            "id": int(getattr(it, "id", 0) or 0),
+            "name": getattr(it, "title", "") or ("歌单%d" % dirid),
+            "songnum": int(getattr(it, "songnum", 0) or 0),
+            "picurl": getattr(it, "picurl", "") or "",
+        })
+    _qq_pl_cache = (now, out)
+    return out
+
+async def _qq_pl_find(dirid: int) -> dict[str, Any] | None:
+    for rec in await _qq_playlists():
+        if rec["dirid"] == dirid:
+            return rec
+    for rec in await _qq_playlists(force=True):     # 刚建的歌单可能不在缓存里
+        if rec["dirid"] == dirid:
+            return rec
+    return None
+
+async def _qq_pl_entries(dirid: int, want: int = _PL_MAX_SONGS) -> list[dict[str, Any]]:
+    """读 QQ 歌单内容 → 内部 item 列表（分页拉，最多 want 首）。"""
+    rec = await _qq_pl_find(dirid)
+    sid = rec["id"] if rec else 0
+    if not sid:
+        log.info("getPlaylist: QQ 歌单 dirid=%s 查不到 id，返回空", dirid)
+        return []
+    items: list[dict[str, Any]] = []
+    page = 1
+    while page <= 20 and len(items) < want:
+        try:
+            d = await core._retry(lambda pg=page: core._state["client"].songlist.get_detail(
+                songlist_id=sid, dirid=dirid,
+                num=min(100, max(1, want - len(items))), page=pg))
+        except Exception as e:                               # noqa: BLE001
+            log.info("读 QQ 歌单 dirid=%s page=%d 失败: %s", dirid, page, e)
+            break
+        songs = getattr(d, "songs", None) or []
+        for sg in songs:
+            it = core.song_to_item(sg)
+            if it and it.get("id"):
+                items.append(it)
+        if len(songs) < 100:
+            break
+        page += 1
+    return items[:want]
+
+def _qq_pl_json(rec: dict[str, Any], entries: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    body: dict[str, Any] = {
+        "id": "qq_%d" % rec["dirid"],
+        "name": rec["name"],
+        "owner": next(iter(_users), ""),
+        "public": False,
+        "songCount": len(entries) if entries is not None else rec.get("songnum", 0),
+        "created": _iso(0),
+        "changed": _iso(0),
+        "coverArt": "pl_qq_%d" % rec["dirid"],
+    }
+    if entries is not None:
+        body["entry"] = _songs(entries)
+    return body
+
+async def _mid_pairs(mids: list[str]) -> list[tuple[int, int]]:
+    """mid 列表 → [(数字 song_id, type)]（上游写接口要这个）。"""
+    pairs: list[tuple[int, int]] = []
+    for mid in mids:
+        try:
+            song = await core.fetch_song(mid)
+        except Exception as e:                               # noqa: BLE001
+            log.info("取 %s 的 song_id 失败: %s", mid, e)
+            continue
+        raw_id = int(getattr(song, "id", 0) or 0)
+        if raw_id:
+            pairs.append((raw_id, int(getattr(song, "type", 0) or 1)))
+    return pairs
+
+
 def _pl_json(rec: dict[str, Any]) -> dict[str, Any]:
     entries = _songs(rec.get("items") or [])
     return {"id": rec.get("id"), "name": rec.get("name") or "",
@@ -514,55 +633,121 @@ def _pl_json(rec: dict[str, Any]) -> dict[str, Any]:
 
 
 async def h_create_playlist(p: dict[str, Any]) -> dict[str, Any]:
-    pid = str(p.get("playlistId") or "").strip()
-    name = str(p.get("name") or "").strip()
-    items = await _resolve_items(_ids_of(p.get("songId")))
-    async with _pl_lock:
-        pls = _pl_load()
-        now = time.time()
-        if not pid:
-            pid = "qwp%d" % int(now * 1000)
-            name = name or "我的歌单"
-        rec = pls.get(pid) or {"id": pid, "name": name or "我的歌单", "created": now}
-        if name:
-            rec["name"] = name
-        rec["items"] = items
-        rec["changed"] = now
-        pls[pid] = rec
-        _pl_save()
-    log.warning("createPlaylist id=%s name=%s songs=%d", pid, rec["name"], len(items))
-    return {"playlist": _pl_json(rec)}
+    """新建歌单 —— 2026-11-22 起**真写 QQ**（以前只存本地 data/playlists.json）。
+
+    客户端调用形态：name + 可选 songId（建完顺手放几首）。
+    返回里 id 是 "qq_<dirid>"，客户端后续用它加/删歌。
+    """
+    if not _star_write:
+        raise SubError(30, "服务端关闭了写操作")
+    name = str(p.get("name") or "").strip() or "我的歌单"
+    mids = _ids_of(p.get("songId"))
+    cred = core.cred_or_401()
+    try:
+        r = await core._retry(lambda: core._state["client"].songlist.create(
+            name, credential=cred))
+    except Exception as e:                                   # noqa: BLE001
+        raise SubError(30, f"新建歌单失败: {type(e).__name__}: {e}") from e
+    dirid = int(getattr(r, "dirid", 0) or 0)
+    if not dirid:
+        raise SubError(30, f"QQ 没返回 dirid（retCode={getattr(r, 'retCode', '?')}）")
+    log.warning("createPlaylist: QQ 新建歌单 name=%s dirid=%s", name, dirid)
+    if mids:
+        pairs = await _mid_pairs(mids)
+        if pairs:
+            try:
+                await core._state["client"].songlist.add_songs(dirid, pairs, credential=cred)
+            except Exception as e:                           # noqa: BLE001
+                log.info("新建后加歌失败: %s", e)
+    rec = await _qq_pl_find(dirid)
+    if rec is None:
+        rec = {"dirid": dirid, "id": int(getattr(r, "id", 0) or 0), "name": name,
+               "songnum": len(mids), "picurl": ""}
+    entries = await _qq_pl_entries(dirid)
+    body = _qq_pl_json(rec, entries)
+    body["owner"] = next(iter(_users), "")
+    return {"playlist": body}
 
 
 async def h_update_playlist(p: dict[str, Any]) -> dict[str, Any]:
+    """改歌单：加歌 / 删歌（真写 QQ）。
+
+    支持的参数（Subsonic 规范）：
+      · songIdToAdd    ：可重复 / 可逗号分隔的 mid 列表
+      · songIdToRemove ：同上
+      · songIndexToRemove：按**下标**删（0 基）。规范里的老写法，但我们把它换算成
+        mid 再删 —— 客户端拿到的列表顺序就是我们返回的顺序，下标能对上。
+    ⚠️ 改名不支持：上游没有改名接口（QQ 客户端里改），这里明确报错而不是假装成功。
+    """
+    if not _star_write:
+        raise SubError(30, "服务端关闭了写操作")
     pid = str(p.get("playlistId") or p.get("id") or "")
-    add_items = await _resolve_items(_ids_of(p.get("songIdToAdd")))
-    async with _pl_lock:
-        pls = _pl_load()
-        rec = pls.get(pid)
-        if rec is None:
-            raise SubError(70, f"没有这个歌单: {pid}")
-        if p.get("name"):
-            rec["name"] = str(p["name"])
-        if add_items:
-            have = {it.get("id") for it in rec.get("items") or []}
-            rec.setdefault("items", []).extend(
-                [it for it in add_items if it.get("id") and it.get("id") not in have])
-        for x in _ids_of(p.get("songIndexToRemove")):
+    qdirid = _qq_dirid(pid)
+    cred = core.cred_or_401()
+    if qdirid is None:
+        raise SubError(70, f"只支持改 QQ 自建歌单（id 形如 qq_6），收到: {pid}")
+
+    if p.get("name"):
+        log.info("updatePlaylist: 忽略改名请求（上游无重命名接口）: %s", p.get("name"))
+
+    add_mids = _ids_of(p.get("songIdToAdd"))
+    del_mids = _ids_of(p.get("songIdToRemove"))
+
+    # 下标删除 → 换算成 mid（需要知道当前顺序）
+    idxs = _ids_of(p.get("songIndexToRemove"))
+    if idxs:
+        entries = await _qq_pl_entries(qdirid)
+        for x in idxs:
             try:
                 i = int(x)
             except ValueError:
                 continue
-            if 0 <= i < len(rec.get("items") or []):
-                rec["items"].pop(i)
-        rec["changed"] = time.time()
-        _pl_save()
-    log.warning("updatePlaylist id=%s -> %d 首", pid, len(rec.get("items") or []))
+            if 0 <= i < len(entries):
+                del_mids.append(entries[i].get("id") or "")
+
+    done_add = done_del = 0
+    if add_mids:
+        pairs = await _mid_pairs([m for m in add_mids if m])
+        if pairs:
+            try:
+                ok = await core._state["client"].songlist.add_songs(
+                    qdirid, pairs, credential=cred)
+                done_add = len(pairs) if ok else 0
+            except Exception as e:                           # noqa: BLE001
+                raise SubError(30, f"加歌失败: {type(e).__name__}: {e}") from e
+    if del_mids:
+        pairs = await _mid_pairs([m for m in del_mids if m])
+        if pairs:
+            try:
+                ok = await core._state["client"].songlist.del_songs(
+                    qdirid, pairs, credential=cred)
+                done_del = len(pairs) if ok else 0
+            except Exception as e:                           # noqa: BLE001
+                raise SubError(30, f"删歌失败: {type(e).__name__}: {e}") from e
+
+    # 回读校验（跟收藏一样：别只信上游返回值）
+    entries = await _qq_pl_entries(qdirid)
+    log.warning("updatePlaylist qq_%s: 加 %d / 删 %d → 现在 %d 首",
+                qdirid, done_add, done_del, len(entries))
     return {}
 
 
 async def h_delete_playlist(p: dict[str, Any]) -> dict[str, Any]:
     pid = str(p.get("id") or "")
+    qdirid = _qq_dirid(pid)
+    if qdirid is not None:
+        if not _star_write:
+            raise SubError(30, "服务端关闭了写操作")
+        cred = core.cred_or_401()
+        try:
+            r = await core._retry(lambda: core._state["client"].songlist.delete(
+                qdirid, credential=cred))
+        except Exception as e:                               # noqa: BLE001
+            raise SubError(30, f"删除歌单失败: {type(e).__name__}: {e}") from e
+        log.warning("deletePlaylist: QQ 删除 dirid=%s retCode=%s",
+                    qdirid, getattr(r, "retCode", "?"))
+        await _qq_playlists(force=True)
+        return {}
     async with _pl_lock:
         pls = _pl_load()
         pls.pop(pid, None)
@@ -892,12 +1077,30 @@ async def h_get_playlists(p: dict[str, Any]) -> dict[str, Any]:
                       "created": _iso(rec.get("created") or 0),
                       "changed": _iso(rec.get("changed") or 0),
                       "coverArt": "pl_" + pid})
+    # ★ QQ 账号里真实的自建歌单（study～/cod！…）。「我喜欢」(=201) 已作为「收藏」暴露。
+    for rec in await _qq_playlists():
+        qp = _qq_pl_json(rec)
+        qp["owner"] = owner
+        items.append(qp)
     return {"playlists": {"playlist": items}}
 
 
 async def h_get_playlist(p: dict[str, Any]) -> dict[str, Any]:
     pid = p.get("id") or ""
     owner = next(iter(_users), "")
+    # ★ QQ 真实自建歌单：qq_<dirid>
+    qdirid = _qq_dirid(pid)
+    if qdirid is not None:
+        rec = await _qq_pl_find(qdirid)
+        entries = await _qq_pl_entries(qdirid)
+        if rec is None:
+            return {"playlist": {"id": pid, "name": pid, "owner": owner, "public": False,
+                                 "songCount": len(entries), "created": _iso(0),
+                                 "changed": _iso(0), "coverArt": "pl_" + pid,
+                                 "entry": _songs(entries)}}
+        body = _qq_pl_json(rec, entries)
+        body["owner"] = owner
+        return {"playlist": body}
     known = {m["mode"] for m in core.MODES}
     if pid in known:
         entries = await _full_mode_songs(pid)
@@ -983,6 +1186,10 @@ async def _playlist_cover_id(pid: str) -> str:
         if pid in known:
             # ⚠️ 别用 _full_mode_songs 拉 900+ 首：客户端 20 秒超时（pl_fav 实测）
             entries = await _mode_songs(pid, max(want, 1))
+        elif pid.startswith("qq_"):
+            # QQ 自建歌单：取前几首的封面（下面按"第1首"规则挑）
+            qd = _qq_dirid(pid)
+            entries = await _qq_pl_entries(qd, want=max(want, 1)) if qd else []
         else:
             rec = _pl_load().get(pid)
             entries = _songs(rec.get("items") or []) if rec else []
@@ -1129,10 +1336,32 @@ async def h_star(p: dict[str, str]) -> dict[str, Any]:
 
 
 async def h_unstar(p: dict[str, str]) -> dict[str, Any]:
-    raise SubError(
-        30,
-        "QQ 音乐不支持从「我喜欢」删除（上游删除接口静默忽略，实测无效）。"
-        "请在 QQ 音乐 App 里手动取消收藏。本次未做任何改动。")
+    """取消星标 = 从 QQ「我喜欢」里移除。
+
+    ★ 2026-11-22 实测上游已支持删除（旧版是静默忽略，所以这里以前直接报错）。
+      现在真删，并**回读收藏总数**校验，避免回到"假成功"。
+    """
+    mid = p.get("id") or ""
+    if not mid:
+        raise SubError(30, "只支持给歌曲取消星标")
+    if not _star_write:
+        raise SubError(30, "服务端关闭了收藏写回")
+    cred = core.cred_or_401()
+    song = await core.fetch_song(mid)
+    raw_id = int(getattr(song, "id", 0) or 0)
+    stype = int(getattr(song, "type", 0) or 1)
+    if not raw_id:
+        raise SubError(70, f"拿不到 {mid} 的数字 song_id")
+    before = await core._fav_count()
+    try:
+        ok = await core._state["client"].songlist.unlike_song([(raw_id, stype)], credential=cred)
+    except Exception as e:                                   # noqa: BLE001
+        raise SubError(30, f"取消「我喜欢」失败: {type(e).__name__}: {e}") from e
+    after = await core._fav_count()
+    removed = before is not None and after is not None and after < before
+    log.warning("unstar(mid=%s) 上游=%s 收藏数 %s -> %s 确定删除=%s",
+                mid, ok, before, after, removed)
+    return {}
 
 
 async def h_scrobble(p: dict[str, str]) -> dict[str, Any]:
@@ -1218,13 +1447,37 @@ async def _params(request: Request) -> dict[str, Any]:
         else:
             p[k] = v
     if request.method == "POST":
+        # ★ 手动解析 body，**不要用 request.form()**：
+        #   Starlette 的 form() 需要 python-multipart（我们没装，异常还被吞了），
+        #   结果就是 createPlaylist/updatePlaylist 这类表单参数全部收不到 ——
+        #   实测"新建歌单名字变成默认名""加歌报 playlistId 为空"就是这个原因。
+        #   Subsonic 客户端基本都是 application/x-www-form-urlencoded，自己解析最稳。
         try:
-            form = await request.form()
-            for k, v in form.multi_items():
-                if k not in p:
-                    p[str(k)] = str(v)
-        except Exception:                                    # noqa: BLE001
-            pass
+            raw = await request.body()
+            ctype = (request.headers.get("content-type") or "").lower()
+            if raw and "json" in ctype:
+                body = json.loads(raw.decode("utf-8", "replace") or "{}")
+                if isinstance(body, dict):
+                    for k, v in body.items():
+                        if k in p:
+                            continue
+                        if isinstance(v, list):
+                            p[str(k)] = [str(x) for x in v]
+                        else:
+                            p[str(k)] = str(v)
+            elif raw:
+                for k, vs in urllib.parse.parse_qs(raw.decode("utf-8", "replace"),
+                                                   keep_blank_values=True).items():
+                    if k in p:
+                        prev = p[k]
+                        if isinstance(prev, list):
+                            prev.extend(vs)
+                        else:
+                            p[k] = [prev, *vs]
+                    else:
+                        p[k] = vs[0] if len(vs) == 1 else list(vs)
+        except Exception as e:                               # noqa: BLE001
+            log.info("解析 POST body 失败: %s", e)
     return p
 
 

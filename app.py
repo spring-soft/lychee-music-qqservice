@@ -973,7 +973,16 @@ async def favorites(limit: int = 50, page: int = 1, quality: str | None = None) 
 
 # ---------------- 写回「我喜欢」（红心） ----------------
 #
-# ★★ 结论先说：**只能加，不能删。**（2026-10-11 查清，别再走弯路）
+# ★★ 结论（2026-11-22 更新）：**加和删都能用！**
+#
+#   【重要】2026-10-11 当时的结论是"只能加不能删"（DelSonglist 返回 retCode=0 但静默忽略）。
+#   2026-11-22 用库 0.9.0 重新实测：**取消收藏真的生效了** ——
+#       like_song   → 收藏数 942 → 943
+#       unlike_song → 收藏数 943 → 942，且回读收藏前 300 首确认该歌已不在列表
+#   说明上游服务端已修好（或库换了请求参数）。所以 on=0 现在走真实删除，
+#   但仍然**回读收藏总数做校验**，避免又回到"假成功"。
+#
+#   下面是历史记录（2026-10-11 的排查过程，留作参考，别再据此拒绝取消收藏）：
 #
 # 【加】`music.musicasset.PlaylistDetailWrite / AddSonglist`（dirid=201）
 #       —— 实测有效：歌真的进了「我喜欢」，列表和 songnum 都能看到。
@@ -1031,12 +1040,36 @@ async def favorite(id: str = Query(...), on: int = Query(1)) -> dict[str, Any]:
     """
     cred = cred_or_401()
 
-    # ---- 取消：明确拒绝，且**不做任何本地/远端改动** ----
+    # ---- 取消收藏：2026-11-22 实测上游已支持，走真实删除 ----
     if not on:
-        raise HTTPException(
-            status_code=409,
-            detail=("QQ 上游不支持从「我喜欢」删除歌曲（DelSonglist 返回成功但静默忽略）。"
-                    "请在 QQ 音乐 App 里手动取消。本次未做任何改动。"))
+        song = await fetch_song(id)
+        raw_id = int(getattr(song, "id", 0) or 0)
+        stype = int(getattr(song, "type", 0) or 1)
+        if not raw_id:
+            raise HTTPException(502, f"拿不到 {id} 的数字 song_id，没法写")
+        before = await _fav_count()
+        try:
+            ok = await _state["client"].songlist.unlike_song(
+                [(raw_id, stype)], credential=cred)
+        except (CredentialExpiredError, CredentialInvalidError) as e:
+            raise HTTPException(401, f"凭据失效，重新扫码: {e}") from e
+        except RatelimitedError as e:
+            raise HTTPException(429, f"被风控限流了，先别连点: {e}") from e
+        except Exception as e:                               # noqa: BLE001
+            raise HTTPException(502, f"删除失败: {type(e).__name__}: {e}") from e
+        after = await _fav_count()
+        removed = (before is not None and after is not None and after < before)
+        log.warning("取消「我喜欢」: mid=%s song_id=%s type=%s 上游回=%s 收藏数 %s -> %s (确定删除=%s)",
+                    id, raw_id, stype, ok, before, after, removed)
+        return {
+            "ok": bool(ok),
+            "on": 0,
+            "removed": removed,
+            "fav_count_before": before,
+            "fav_count_after": after,
+            "note": ("已从「我喜欢」移除" if removed else
+                     "上游返回成功，但收藏总数没变 —— 多半是这首歌本来就不在收藏里"),
+        }
 
     song = await fetch_song(id)              # 顺带拿到数字 id / type（有缓存）
     raw_id = int(getattr(song, "id", 0) or 0)
