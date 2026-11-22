@@ -773,9 +773,23 @@ async def list_by_mode(mode: str = Query(...), limit: int = 30, page: int = 1,
             label = title
 
         elif mode == "guess":
-            r = await _retry(lambda: _state["client"].recommend.get_guess_recommend(
-                credential=cred_or_401()))
-            songs = getattr(r, "songs", None) or []
+            # ★ 2026-11-22 用户要求：刷歌/雷达 5 首太少，要 30 首。
+            #   上游 get_guess_recommend() 一次只回 ~5 首（没有 num 参数），
+            #   所以**多打几次再按 mid 去重**凑够。刷歌本来就是"每次都不一样"，
+            #   多拉几次不会重复得太厉害，重复的自然被去重。
+            want = max(1, min(limit, 30))
+            seen: dict[str, Any] = {}
+            for _ in range(8):                       # 5 首/次 → 最多 8 次足够 30 首
+                r = await _retry(lambda: _state["client"].recommend.get_guess_recommend(
+                    credential=cred_or_401()))
+                for sg in (getattr(r, "songs", None) or []):
+                    key = getattr(sg, "mid", None) or str(getattr(sg, "id", ""))
+                    if key:
+                        seen.setdefault(key, sg)
+                if len(seen) >= want:
+                    break
+                await asyncio.sleep(0.2)             # 别把上游打太急（有软限流）
+            songs = list(seen.values())[:want]
             label = "刷歌"
 
         elif mode == "radar":
@@ -783,8 +797,20 @@ async def list_by_mode(mode: str = Query(...), limit: int = 30, page: int = 1,
             # 它的入参是 FavSongs(收藏的歌) + EntranceSongs(入口种子)，
             # 而且返回的每条都带 RadioRecTag.RecReasonTemplate（推荐理由），
             # 文案就是"根据你的钟爱为你推荐" —— 即按你的收藏个性化推荐。
-            r = await _retry(lambda: _state["client"].recommend.get_radar_recommend(page=1))
-            songs = getattr(r, "songs", None) or []
+            # ★ 2026-11-22 用户要求 30 首：这个接口**支持 page**（HasMore 表示还有），
+            #   原来只取 page=1（约 5 首），现在翻页凑到 30，按 mid 去重。
+            want = max(1, min(limit, 30))
+            seen: dict[str, Any] = {}
+            for pg in range(1, 9):                   # 最多翻 8 页
+                r = await _retry(lambda pg=pg: _state["client"].recommend.get_radar_recommend(page=pg))
+                for sg in (getattr(r, "songs", None) or []):
+                    key = getattr(sg, "mid", None) or str(getattr(sg, "id", ""))
+                    if key:
+                        seen.setdefault(key, sg)
+                if len(seen) >= want or not getattr(r, "HasMore", True):
+                    break
+                await asyncio.sleep(0.2)
+            songs = list(seen.values())[:want]
             label = "雷达"
 
         else:
