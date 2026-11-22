@@ -957,23 +957,46 @@ def _want_quality(p: dict[str, str]) -> str | None:
     return None
 
 
+# 歌单封面用第几首（0 基）：默认第 6 首。
+# 用户要求（2026-11-22）：「收藏歌单封面默认取第 6 个，不足 6 个就取第 1 个」。
+# 原因：QQ 音乐的「我喜欢」里**前 5 首是置顶的**（用户自己固定的，不会变），
+#   第 6 首才是最新的"真实收藏" —— 所以封面取第 6 首才会**随收藏变化**，
+#   取第 1 首会一直是那张置顶歌的封面。
+_PLAYLIST_COVER_INDEX = 5
+
 async def _playlist_cover_id(pid: str) -> str:
-    """歌单封面 = 歌单里第一首有封面的歌的 coverArt（QQ 专辑 mid）。"""
+    """歌单封面 = 歌单里第 N 首（默认第 6 首）有封面的歌的专辑封面。"""
     known = {m["mode"] for m in core.MODES}
+    want = _PLAYLIST_COVER_INDEX + 1        # 需要拿到前 6 首才能挑第 6 首
     try:
         if pid in known:
-            # ★ 只取第一页（1 首）就够当封面了 —— 用 _full_mode_songs 拉 900+ 首
-            #   会超过客户端 20 秒超时（实测 pl_fav 942 首全量拉取 = 超时）
-            entries = await _mode_songs(pid, 1)
+            # ⚠️ 别用 _full_mode_songs 拉 900+ 首：客户端 20 秒超时（pl_fav 实测）
+            entries = await _mode_songs(pid, max(want, 1))
         else:
             rec = _pl_load().get(pid)
             entries = _songs(rec.get("items") or []) if rec else []
     except Exception as e:                                   # noqa: BLE001
         log.info("歌单封面解析失败 %s: %s", pid, e)
         return ""
-    for it in entries:
+
+    if not entries:
+        return ""
+
+    def cover_of(it: dict[str, Any]) -> str:
         cid = it.get("coverArt") or it.get("cover") or ""
-        if cid and cid != "none":
+        return "" if (not cid or cid == "none") else cid
+
+    # ① 够 6 首 → 用第 6 首（前 5 首是置顶，第 6 首才是最新收藏）
+    # ② 不够 6 首 → 退回第 1 首（用户明确要求）
+    # ③ 选中的那首没封面 → 在候选范围内再找第一个有封面的
+    if len(entries) > _PLAYLIST_COVER_INDEX:
+        for it in entries[_PLAYLIST_COVER_INDEX:]:
+            cid = cover_of(it)
+            if cid:
+                return cid
+    for it in entries:
+        cid = cover_of(it)
+        if cid:
             return cid
     return ""
 
