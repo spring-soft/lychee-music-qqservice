@@ -654,10 +654,20 @@ async def h_get_song(p: dict[str, str]) -> dict[str, Any]:
 
 
 async def h_get_starred2(p: dict[str, str]) -> dict[str, Any]:
-    # 整份「我喜欢」都返回（以前只给 100 首，客户端收藏列表会永远停在 100）
-    return {"starred2": {"song": await _full_mode_songs("fav"),
-                         "album": [], "artist": []}}
+    """OpenSubsonic 的 getStarred2 → 键名必须是 starred2。"""
+    return {"starred2": {"song": await _full_mode_songs("fav")}}
 
+
+async def h_get_starred(p: dict[str, str]) -> dict[str, Any]:
+    """Subsonic 1.x 老式 getStarred → 键名必须是 **starred**（不是 starred2）。
+
+    ★ 2026-11-22 用户反馈：客户端歌单列表里有个「我喜欢的音乐」是空的。
+      它不是服务端歌单 —— 是客户端内置的"星标歌曲"入口，读的就是这个老接口。
+      我们之前把 getStarred 也指到 h_get_starred2，返回的键是 `starred2`，
+      老客户端找 `starred` 自然拿到空 → 显示空歌单。
+      现在按规范分开：老接口回 starred，内容取 QQ 收藏（=「收藏」歌单同源）。
+    """
+    return {"starred": {"song": await _full_mode_songs("fav")}}
 
 # ------------------------------------------------------------------ 专辑 / 歌手浏览
 #
@@ -1171,7 +1181,7 @@ _HANDLERS: dict[str, Callable[[dict[str, str]], Any]] = {
     "search": h_search,
     "search2": h_search,
     "search3": h_search,
-    "getStarred": h_get_starred2,
+    "getStarred": h_get_starred,
     "getStarred2": h_get_starred2,
     "getRandomSongs": h_get_random,
     "getPlaylists": h_get_playlists,
