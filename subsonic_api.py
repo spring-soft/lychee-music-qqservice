@@ -509,7 +509,8 @@ def _pl_json(rec: dict[str, Any]) -> dict[str, Any]:
     return {"id": rec.get("id"), "name": rec.get("name") or "",
             "owner": next(iter(_users), ""), "public": False,
             "songCount": len(entries), "created": _iso(rec.get("created") or 0),
-            "changed": _iso(rec.get("changed") or 0), "entry": entries}
+            "changed": _iso(rec.get("changed") or 0),
+            "coverArt": "pl_" + str(rec.get("id") or ""), "entry": entries}
 
 
 async def h_create_playlist(p: dict[str, Any]) -> dict[str, Any]:
@@ -866,16 +867,21 @@ async def h_get_playlists(p: dict[str, Any]) -> dict[str, Any]:
     """
     owner = next(iter(_users), "")
     items: list[dict[str, Any]] = []
+    # ★ 2026-11-22 用户反馈"歌单封面显示不出来"：Subsonic 的歌单对象要带 coverArt，
+    #   客户端才会去 /rest/getCoverArt?id=<coverArt> 取图。用 "pl_<歌单id>" 这个
+    #   约定 id，实际图片在 h_cover 里解析成"歌单第一首歌的专辑封面"。
     for m in core.MODES:
         hit = _pc.get(m["mode"])
         items.append({"id": m["mode"], "name": m["name"], "owner": owner,
                       "public": False, "songCount": len(hit[1]) if hit else 0,
-                      "created": _iso(0), "changed": _iso(0)})
+                      "created": _iso(0), "changed": _iso(0),
+                      "coverArt": "pl_" + m["mode"]})
     for pid, rec in _pl_load().items():
         items.append({"id": pid, "name": rec.get("name") or pid, "owner": owner,
                       "public": False, "songCount": len(rec.get("items") or []),
                       "created": _iso(rec.get("created") or 0),
-                      "changed": _iso(rec.get("changed") or 0)})
+                      "changed": _iso(rec.get("changed") or 0),
+                      "coverArt": "pl_" + pid})
     return {"playlists": {"playlist": items}}
 
 
@@ -888,7 +894,8 @@ async def h_get_playlist(p: dict[str, Any]) -> dict[str, Any]:
         label = next(m["name"] for m in core.MODES if m["mode"] == pid)
         return {"playlist": {"id": pid, "name": label, "owner": owner,
                              "public": False, "songCount": len(entries),
-                             "created": _iso(0), "changed": _iso(0), "entry": entries}}
+                             "created": _iso(0), "changed": _iso(0),
+                             "coverArt": "pl_" + pid, "entry": entries}}
     rec = _pl_load().get(pid)
     if rec is not None:
         return {"playlist": _pl_json(rec)}
@@ -897,7 +904,7 @@ async def h_get_playlist(p: dict[str, Any]) -> dict[str, Any]:
     log.info("getPlaylist: 未知歌单 %s，返回空歌单", pid)
     return {"playlist": {"id": pid, "name": pid, "owner": owner, "public": False,
                          "songCount": 0, "created": _iso(0), "changed": _iso(0),
-                         "entry": []}}
+                         "coverArt": "pl_" + pid, "entry": []}}
 
 
 def _force_https(url: str) -> str:
@@ -950,10 +957,37 @@ def _want_quality(p: dict[str, str]) -> str | None:
     return None
 
 
+async def _playlist_cover_id(pid: str) -> str:
+    """歌单封面 = 歌单里第一首有封面的歌的 coverArt（QQ 专辑 mid）。"""
+    known = {m["mode"] for m in core.MODES}
+    try:
+        if pid in known:
+            # ★ 只取第一页（1 首）就够当封面了 —— 用 _full_mode_songs 拉 900+ 首
+            #   会超过客户端 20 秒超时（实测 pl_fav 942 首全量拉取 = 超时）
+            entries = await _mode_songs(pid, 1)
+        else:
+            rec = _pl_load().get(pid)
+            entries = _songs(rec.get("items") or []) if rec else []
+    except Exception as e:                                   # noqa: BLE001
+        log.info("歌单封面解析失败 %s: %s", pid, e)
+        return ""
+    for it in entries:
+        cid = it.get("coverArt") or it.get("cover") or ""
+        if cid and cid != "none":
+            return cid
+    return ""
+
+
 async def h_cover(p: dict[str, str]) -> Response:
     mid = p.get("id") or ""
     if not mid or mid == "none":
         return Response(status_code=204)
+    if mid.startswith("pl_"):
+        # 歌单封面：解析成第一首歌的专辑封面（Navidrome/Feishin/音流都会这么请求）
+        cid = await _playlist_cover_id(mid[3:])
+        if not cid:
+            return Response(status_code=204)
+        mid = cid
     try:
         size = int(p.get("size") or 300)
     except ValueError:
@@ -981,8 +1015,57 @@ async def h_lyrics_by_song_id(p: dict[str, str]) -> dict[str, Any]:
 
 
 async def h_get_lyrics(p: dict[str, str]) -> dict[str, Any]:
-    """老式 getLyrics（按 artist/title 查）—— 我们只能按 id 查，返回空，别报错。"""
-    return {}
+    """老式 getLyrics（Subsonic 1.x）：按 artist + title 查歌词。
+
+    ★ 2026-11-22 用户反馈"Feishin 有歌词、音流没歌词"：
+      Feishin 用 OpenSubsonic 的 getLyricsBySongId（我们实现了），
+      而音流等客户端仍用**老式 getLyrics(artist,title)** —— 之前这里直接返回空。
+      现在按 title(+artist) 在 QQ 搜一首最像的，取它的 LRC 文本返回。
+      有些客户端会带 id 参数，那就直接用 id（最准）。
+    """
+    artist = (p.get("artist") or "").strip()
+    title = (p.get("title") or "").strip()
+    mid = (p.get("id") or "").strip()
+
+    if not mid:
+        q = title or artist
+        if not q:
+            return {}
+        try:
+            res = await core.search(q=q, limit=10)
+        except Exception as e:                               # noqa: BLE001
+            log.info("getLyrics 搜索失败: %s", e)
+            return {}
+        items = (res or {}).get("items") if isinstance(res, dict) else (res or [])
+        best: dict[str, Any] | None = None
+        for it in items or []:
+            t = (it.get("title") or "").lower()
+            a = (it.get("artist") or "").lower()
+            if title and title.lower() not in t:
+                continue
+            if artist and artist.lower() not in a:
+                continue
+            best = it
+            break
+        if best is None and items:
+            best = items[0]                     # 退而求其次：第一条结果
+        if best is None:
+            return {}
+        mid = best.get("id") or ""
+        artist = artist or (best.get("artist") or "")
+        title = title or (best.get("title") or "")
+
+    if not mid:
+        return {}
+    try:
+        lrc = await core.lyric(id=mid)
+    except Exception as e:                                   # noqa: BLE001
+        log.info("getLyrics 取歌词失败 %s: %s", mid, e)
+        return {}
+    if not isinstance(lrc, str) or not lrc.strip():
+        return {}
+    log.info("getLyrics 命中：%s - %s（%d 字节）", artist, title, len(lrc))
+    return {"lyrics": {"artist": artist, "title": title, "value": lrc}}
 
 
 async def h_star(p: dict[str, str]) -> dict[str, Any]:
