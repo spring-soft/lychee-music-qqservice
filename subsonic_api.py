@@ -967,12 +967,13 @@ def _want_quality(p: dict[str, str]) -> str | None:
     return None
 
 
-# 歌单封面用第几首（0 基）：默认第 6 首。
-# 用户要求（2026-11-22）：「收藏歌单封面默认取第 6 个，不足 6 个就取第 1 个」。
-# 原因：QQ 音乐的「我喜欢」里**前 5 首是置顶的**（用户自己固定的，不会变），
-#   第 6 首才是最新的"真实收藏" —— 所以封面取第 6 首才会**随收藏变化**，
-#   取第 1 首会一直是那张置顶歌的封面。
+# 歌单封面用第几首（0 基）。
+# 用户要求（2026-11-22，两次澄清后的最终版）：
+#   **只有「收藏」取第 6 首**，其它歌单一律取第 1 首。
+#   收藏取第 6 首的原因：QQ「我喜欢」里前 5 首是用户置顶的（固定不变），
+#   第 6 首才是最新的真实收藏 —— 取它封面才会随收藏变化；不足 6 首就退回第 1 首。
 _PLAYLIST_COVER_INDEX = 5
+_PLAYLIST_COVER_SIXTH_ONLY = "fav"   # 仅这个歌单用第 6 首，其余用第 1 首
 
 async def _playlist_cover_id(pid: str) -> str:
     """歌单封面 = 歌单里第 N 首（默认第 6 首）有封面的歌的专辑封面。"""
@@ -996,14 +997,14 @@ async def _playlist_cover_id(pid: str) -> str:
         cid = it.get("coverArt") or it.get("cover") or ""
         return "" if (not cid or cid == "none") else cid
 
-    # ① 够 6 首 → 用第 6 首（前 5 首是置顶，第 6 首才是最新收藏）
-    # ② 不够 6 首 → 退回第 1 首（用户明确要求）
-    # ③ 选中的那首没封面 → 在候选范围内再找第一个有封面的
-    if len(entries) > _PLAYLIST_COVER_INDEX:
-        for it in entries[_PLAYLIST_COVER_INDEX:]:
+    # 只有「收藏」要跳过前 5 个置顶、用第 6 首；其它歌单直接用第 1 首。
+    start = _PLAYLIST_COVER_INDEX if pid == _PLAYLIST_COVER_SIXTH_ONLY else 0
+    if start < len(entries):
+        for it in entries[start:]:
             cid = cover_of(it)
             if cid:
                 return cid
+    # 兜底：从第 1 首开始找第一个有封面的（收藏不足 6 首时会走到这里）
     for it in entries:
         cid = cover_of(it)
         if cid:
