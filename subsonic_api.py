@@ -1219,11 +1219,20 @@ async def _playlist_cover_id(pid: str) -> str:
     return ""
 
 
+# 歌单封面（pl_*）和歌曲封面的缓存策略必须分开：
+#   · 歌曲封面（专辑图）几乎不变 → 1 天
+#   · 歌单封面 = "第N首歌的封面"，**歌单内容一变封面就该变**
+#     （用户反馈 2026-11-23：换了歌单里的歌，封面一直不更新）
+#     → 只给 60 秒，客户端一分钟内一定会重新拉
+_COVER_MAXAGE_SONG = 86400
+_COVER_MAXAGE_PLAYLIST = 60
+
 async def h_cover(p: dict[str, str]) -> Response:
     mid = p.get("id") or ""
     if not mid or mid == "none":
         return Response(status_code=204)
-    if mid.startswith("pl_"):
+    is_playlist = mid.startswith("pl_")
+    if is_playlist:
         # 歌单封面：解析成第一首歌的专辑封面（Navidrome/Feishin/音流都会这么请求）
         cid = await _playlist_cover_id(mid[3:])
         if not cid:
@@ -1234,8 +1243,9 @@ async def h_cover(p: dict[str, str]) -> Response:
     except ValueError:
         size = 300
     data, ctype = await _cover_bytes(mid, size)
+    maxage = _COVER_MAXAGE_PLAYLIST if is_playlist else _COVER_MAXAGE_SONG
     return Response(data, media_type=ctype,
-                    headers={"Cache-Control": "public, max-age=86400"})
+                    headers={"Cache-Control": "public, max-age=%d, must-revalidate" % maxage})
 
 
 async def h_lyrics_by_song_id(p: dict[str, str]) -> dict[str, Any]:
