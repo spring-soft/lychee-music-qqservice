@@ -76,6 +76,9 @@ DEFAULT_CFG: dict[str, Any] = {
     "volume": 80,
     # 音频输出目标：dac=USB DAC（默认）/ bt=蓝牙音箱。切换走 POST /v1/player/audio
     "audio_target": "dac",
+    # 自动续播顺序：list=列表循环（保持历史默认）/ sequence=顺序播放
+    # single=单曲循环 / shuffle=随机播放
+    "repeat_mode": "list",
     # 每个输出目标各自的音量（用户要求：切设备要跟着切回它自己的音量）
     "volumes": {"dac": 30, "bt": 20},
     "nav": {"host": "http://127.0.0.1:4533", "user": "", "password": ""},
@@ -92,6 +95,15 @@ NAV_MODES = [
     {"index": 1, "mode": "starred", "name": "我的收藏",   "desc": "getStarred2 星标歌曲"},
     {"index": 2, "mode": "random",  "name": "随机 30 首", "desc": "getRandomSongs"},
 ]
+
+# 自动续播顺序。网页和 API 都用这组稳定字符串，不把中文名当协议字段。
+REPEAT_MODES = ("sequence", "list", "single", "shuffle")
+REPEAT_LABELS = {
+    "sequence": "顺序播放",
+    "list": "列表循环",
+    "single": "单曲循环",
+    "shuffle": "随机播放",
+}
 
 
 # ============================================================ 配置
@@ -449,6 +461,13 @@ class Nav:
             raise RuntimeError(f"Navidrome 查不到 {sid}")
         return _nav_item(s)
 
+    async def is_starred(self, sid: str) -> bool:
+        d = await self.get("getSong", id=sid)
+        return bool((d.get("song") or {}).get("starred"))
+
+    async def set_star(self, sid: str, on: bool) -> None:
+        await self.get("star" if on else "unstar", id=sid)
+
     async def search(self, q: str, limit: int) -> list[dict[str, Any]]:
         d = await self.get("search3", query=q, songCount=limit,
                            artistCount=0, albumCount=0)
@@ -558,6 +577,8 @@ class Player:
         self.volumes = {"dac": int(v.get("dac", cfg.get("volume", 30))),
                         "bt": int(v.get("bt", 20))}
         self.volume = self.volumes[self.audio_target]
+        repeat_mode = str(cfg.get("repeat_mode") or "list")
+        self.repeat_mode = repeat_mode if repeat_mode in REPEAT_MODES else "list"
         self._err_streak = 0
         # ---- USB DAC 热插拔状态（见文件上部 dac_present() 的说明）----
         self.dac_ok = True               # DAC 现在在不在
@@ -784,14 +805,30 @@ class Player:
             if self.index < 0:
                 return
             # ⚠️ 这里在后台任务里（mpv 事件触发的），抛出去没人接 —— 必须自己兜住
-            # ★ 播到队列最后一首时先**自动续一批**再继续，别回头从头放（用户要求：
-            #   刷歌只有 5 首，播到底要能接着取；收藏/歌单同理）。
-            nxt = (self.index + 1) % len(self.queue)
-            if self.index >= len(self.queue) - 1 and self.source == "qq" and not self.exhausted:
-                added = await self._more_locked(30)
-                if added:
-                    nxt = len(self.queue) - added     # 第一首新加的
-                    log.warning("列表到底 → 自动续了 %d 首，接着放第 %d 首", added, nxt + 1)
+            if self.repeat_mode == "single":
+                nxt = self.index
+            elif self.repeat_mode == "shuffle":
+                nxt = secrets.randbelow(len(self.queue))
+            else:
+                at_end = self.index >= len(self.queue) - 1
+                nxt = self.index + 1
+                if at_end and self.source == "qq" and not self.exhausted:
+                    # 刷歌只有几首，列表循环/顺序播放都先续一批再决定是否到头。
+                    added = await self._more_locked(30)
+                    if added:
+                        nxt = len(self.queue) - added
+                        log.warning("列表到底 → 自动续了 %d 首，接着放第 %d 首", added, nxt + 1)
+                    else:
+                        at_end = True
+                if at_end and self.repeat_mode == "sequence":
+                    log.warning("顺序播放到列表末尾，停止（repeat_mode=sequence）")
+                    with contextlib.suppress(Exception):
+                        await self.mpv.stop()
+                    if self.audio_target == "bt":
+                        await self._bt_suspend(True)
+                    return
+                if at_end:
+                    nxt = 0
             try:
                 await self._start_index(nxt)
             except Exception as e:                      # noqa: BLE001
@@ -972,7 +1009,14 @@ class Player:
                 raise HTTPException(409, "队列是空的，先挑个列表或单曲")
             self._next_url, self._next_idx = None, -1
             n = len(self.queue)
-            await self._start_index(((self.index if self.index >= 0 else 0) + delta) % n)
+            if delta > 0 and self.repeat_mode == "shuffle" and n > 1:
+                cur = self.index if self.index >= 0 else 0
+                nxt = secrets.randbelow(n - 1)
+                if nxt >= cur:
+                    nxt += 1
+                await self._start_index(nxt)
+            else:
+                await self._start_index(((self.index if self.index >= 0 else 0) + delta) % n)
         return await self.status()
 
     async def stop(self) -> dict[str, Any]:
@@ -1179,6 +1223,16 @@ class Player:
         self._vol_task = asyncio.create_task(self._save_volume_soon())
         return await self.status()
 
+    async def set_repeat_mode(self, mode: str) -> dict[str, Any]:
+        if mode not in REPEAT_MODES:
+            raise HTTPException(400, f"repeat_mode 只能是：{', '.join(REPEAT_MODES)}")
+        async with self.lock:
+            self.repeat_mode = mode
+            self.cfg["repeat_mode"] = mode
+            save_cfg(self.cfg)
+        log.warning("播放顺序 → %s（%s）", REPEAT_LABELS[mode], mode)
+        return await self.status()
+
     async def _save_volume_soon(self) -> None:
         self.cfg["volumes"] = dict(self.volumes)
         await asyncio.sleep(3)
@@ -1223,6 +1277,8 @@ class Player:
             "dac": {"present": self.dac_ok, "device": self.mpv.device},
             # 音频输出目标与蓝牙状态（设备/网页显示用）
             "audio_target": self.audio_target,
+            "repeat_mode": self.repeat_mode,
+            "repeat_name": REPEAT_LABELS[self.repeat_mode],
             "cache_prepare": cache_prepare,
             "bt": {"last": btmod.last(),
                    "connected": (
@@ -1340,6 +1396,13 @@ async def player_seek(pos_ms: int = Query(...)) -> dict[str, Any]:
 @router.get("/volume")
 async def player_volume(level: int = Query(...)) -> dict[str, Any]:
     return await get_player().set_volume(level)
+
+
+@router.get("/repeat")
+async def player_repeat(
+    mode: str = Query(..., pattern="^(sequence|list|single|shuffle)$"),
+) -> dict[str, Any]:
+    return await get_player().set_repeat_mode(mode)
 
 
 @router.get("/queue")

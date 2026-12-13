@@ -122,7 +122,14 @@ GET  /v1/player/status
 GET  /v1/player/play
 GET  /v1/player/pause
 GET  /v1/player/resume
+GET  /v1/player/repeat?mode=list
 POST /v1/player/audio?target=dac|bt
+GET  /v1/player/output
+POST /v1/player/output?target=dac|esp|bt
+GET  /v1/player/sleep
+POST /v1/player/sleep?min=5
+GET  /v1/player/favorite
+POST /v1/player/favorite?on=1|0
 
 GET  /v1/download/add?id=<mid>
 GET  /v1/download/list

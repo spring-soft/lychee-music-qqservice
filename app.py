@@ -113,6 +113,9 @@ DATA_DIR = Path(os.environ.get("QQ_DATA_DIR", "/data"))
 CRED_PATH = DATA_DIR / "credential.json"
 # 网页控制台的静态页（部署在 /opt/qqmusic/www/index.html）
 WWW_DIR = Path(os.environ.get("QQ_WWW_DIR", "/opt/qqmusic/www"))
+# ESP 设备的本机 API。网页控制台的输出气泡通过服务器代理到这里，
+# 避免浏览器从 :3210 跨域直连 ESP，也避免把 ESP 地址写死在静态页里。
+ESP_API_BASE = os.environ.get("ESP_API_BASE", "http://192.168.0.105").rstrip("/")
 
 # 封面 URL 模板（**给固件参考**：本服务不代理封面，固件自己拼这个 URL 直连）。
 #   格式：http://y.qq.com/music/photo_new/T002R{size}x{size}M000{albumMid}.jpg
@@ -430,6 +433,144 @@ async def console_index() -> Any:
 @app.get("/favicon.ico")
 async def favicon() -> Any:
     return JSONResponse({"ok": True})
+
+
+# ---------------- 播放设备：DAC / ESP 本机 / 蓝牙音箱 ----------------
+#
+# ESP 的 /api/out 已经负责跨设备切换：
+#   0 = ESP 本机解码，1 = 服务器 DAC，2 = 服务器蓝牙音箱。
+# 网页控制台不能跨域直连 ESP，所以这里做一层很薄的代理。DAC/BT 在 ESP
+# 离线时仍可直接控制服务器；ESP 选项必须等设备在线。
+
+ESP_OUT_DEV = {"esp": 0, "dac": 1}
+
+
+async def _esp_output_read(client: httpx.AsyncClient) -> dict[str, Any]:
+    r = await client.get(f"{ESP_API_BASE}/api/out")
+    r.raise_for_status()
+    d = r.json()
+    return {"out": int(d.get("out", -1)), "name": str(d.get("out_name") or "")}
+
+
+async def _esp_output_set(client: httpx.AsyncClient, dev: int) -> None:
+    r = await client.post(f"{ESP_API_BASE}/api/out", json={"dev": dev})
+    r.raise_for_status()
+
+
+async def _esp_output_wait(client: httpx.AsyncClient, want: int,
+                           timeout: float = 20.0) -> dict[str, Any] | None:
+    deadline = time.monotonic() + timeout
+    last: dict[str, Any] | None = None
+    while time.monotonic() < deadline:
+        try:
+            last = await _esp_output_read(client)
+            if last["out"] == want:
+                return last
+        except (httpx.HTTPError, ValueError, TypeError):
+            pass
+        await asyncio.sleep(0.4)
+    return last
+
+
+async def _output_payload(client: httpx.AsyncClient) -> dict[str, Any]:
+    p = player.get_player()
+    server_target = p.audio_target
+    esp_online = True
+    esp_out: int | None = None
+    esp_name = ""
+    try:
+        esp = await _esp_output_read(client)
+        esp_out = esp["out"]
+        esp_name = esp["name"]
+        if esp_out == 0:
+            target = "esp"
+        else:
+            target = "bt" if server_target == "bt" else "dac"
+    except (httpx.HTTPError, ValueError, TypeError):
+        esp_online = False
+        target = server_target
+    return {
+        "ok": True,
+        "target": target,
+        "server_target": server_target,
+        "esp": {"online": esp_online, "out": esp_out, "name": esp_name},
+        "options": [
+            {"target": "dac", "name": "DAC", "available": bool(p.dac_ok)},
+            {"target": "esp", "name": "ESP", "available": esp_online},
+            {"target": "bt", "name": "蓝牙音箱", "available": True},
+        ],
+    }
+
+
+@app.get("/v1/player/output")
+async def player_output_status() -> dict[str, Any]:
+    timeout = httpx.Timeout(2.0, connect=1.2)
+    async with httpx.AsyncClient(timeout=timeout, trust_env=False) as client:
+        return await _output_payload(client)
+
+
+@app.post("/v1/player/output")
+async def player_output_set(
+    target: str = Query(..., pattern="^(dac|esp|bt)$"),
+) -> dict[str, Any]:
+    p = player.get_player()
+    timeout = httpx.Timeout(4.0, connect=1.5)
+    async with httpx.AsyncClient(timeout=timeout, trust_env=False) as client:
+        try:
+            esp = await _esp_output_read(client)
+        except (httpx.HTTPError, ValueError, TypeError):
+            esp = None
+
+        if target == "esp":
+            if esp is None:
+                raise HTTPException(503, "ESP 不在线，无法切到 ESP 本机播放")
+            await _esp_output_set(client, ESP_OUT_DEV["esp"])
+            now = await _esp_output_wait(client, ESP_OUT_DEV["esp"])
+            if not now or now["out"] != ESP_OUT_DEV["esp"]:
+                raise HTTPException(502, "ESP 没有完成本机输出切换")
+            return await _output_payload(client)
+
+        # DAC 和蓝牙都属于服务器输出：先切服务器音频目标。若 ESP 还在本机
+        # 解码，再把它切到「服务器」模式，避免本机与服务器同时出声。
+        await p.set_audio_target(target)
+        if esp is not None and esp["out"] == 0:
+            await _esp_output_set(client, ESP_OUT_DEV["dac"])
+            now = await _esp_output_wait(client, ESP_OUT_DEV["dac"])
+            if not now or now["out"] != ESP_OUT_DEV["dac"]:
+                raise HTTPException(502, "ESP 没有完成服务器输出切换")
+
+        return await _output_payload(client)
+
+
+async def _esp_sleep_read(client: httpx.AsyncClient) -> dict[str, Any]:
+    r = await client.get(f"{ESP_API_BASE}/api/sleep")
+    r.raise_for_status()
+    d = r.json()
+    return {"ok": True, "on": bool(d.get("on")), "remain_s": max(0, int(d.get("remain_s") or 0))}
+
+
+@app.get("/v1/player/sleep")
+async def player_sleep_status() -> dict[str, Any]:
+    timeout = httpx.Timeout(3.0, connect=1.2)
+    try:
+        async with httpx.AsyncClient(timeout=timeout, trust_env=False) as client:
+            return await _esp_sleep_read(client)
+    except (httpx.HTTPError, ValueError, TypeError) as e:
+        raise HTTPException(503, f"ESP 不在线，读不到定时关闭状态：{e}") from e
+
+
+@app.post("/v1/player/sleep")
+async def player_sleep_set(min: int = Query(0, ge=0, le=180)) -> dict[str, Any]:
+    timeout = httpx.Timeout(4.0, connect=1.5)
+    try:
+        async with httpx.AsyncClient(timeout=timeout, trust_env=False) as client:
+            r = await client.post(f"{ESP_API_BASE}/api/sleep", json={"min": min})
+            r.raise_for_status()
+            d = r.json()
+            return {"ok": True, "on": bool(d.get("remain_s")),
+                    "remain_s": max(0, int(d.get("remain_s") or 0))}
+    except (httpx.HTTPError, ValueError, TypeError) as e:
+        raise HTTPException(503, f"ESP 不在线，设置不了定时关闭：{e}") from e
 
 
 # ---------------- /v1/health ----------------
@@ -1290,6 +1431,54 @@ async def favorite(id: str = Query(...), on: int = Query(1)) -> dict[str, Any]:
         "note": ("已加入" if added else
                  "上游返回成功，但收藏总数没变 —— 多半是这首歌本来就在你「我喜欢」里"),
     }
+
+
+async def _current_song_for_favorite() -> tuple[player.Player, dict[str, Any]]:
+    p = player.get_player()
+    st = await p.status()
+    song = st.get("song") or {}
+    if not song.get("id"):
+        raise HTTPException(409, "现在没有在播放的歌曲")
+    return p, song
+
+
+@app.get("/v1/player/favorite")
+async def player_favorite_status() -> dict[str, Any]:
+    p, song = await _current_song_for_favorite()
+    sid, back = str(song["id"]), int(song.get("back") or 0)
+    if back == 1:
+        on = await is_qq_favorite(sid)
+    else:
+        if p.nav is None:
+            raise HTTPException(503, "这台服务器没配置 Navidrome 账号")
+        try:
+            on = await p.nav.is_starred(sid)
+        except Exception as e:                            # noqa: BLE001
+            raise HTTPException(502, f"读取 Navidrome 收藏状态失败：{e}") from e
+    return {"ok": True, "id": sid, "back": back, "on": on,
+            "title": song.get("title") or ""}
+
+
+@app.post("/v1/player/favorite")
+async def player_favorite_set(
+    on: int = Query(..., ge=0, le=1),
+) -> dict[str, Any]:
+    p, song = await _current_song_for_favorite()
+    sid, back = str(song["id"]), int(song.get("back") or 0)
+    want = bool(on)
+    if back == 1:
+        await favorite(id=sid, on=on)
+        confirmed = await is_qq_favorite(sid)
+    else:
+        if p.nav is None:
+            raise HTTPException(503, "这台服务器没配置 Navidrome 账号")
+        try:
+            await p.nav.set_star(sid, want)
+            confirmed = await p.nav.is_starred(sid)
+        except Exception as e:                            # noqa: BLE001
+            raise HTTPException(502, f"写回 Navidrome 收藏失败：{e}") from e
+    return {"ok": True, "id": sid, "back": back, "on": confirmed,
+            "title": song.get("title") or ""}
 
 
 # ============================================================ 服务器端播放器的取数回调
