@@ -12,10 +12,11 @@
  ├─ NetworkManager → 连 TP-LINK_4225（**静态 IP 192.168.0.116**，autoconnect=yes）
  ├─ /etc/fstab  → mnt-usb.automount（按需挂载 U 盘曲库，nofail）
  ├─ qqmusic.service（FastAPI :3210，enabled）
+ ├─ qqweb.socket/qqweb.service（Navidrome 风格垫片 + 网页 :3211）
  ├─ navidrome.service（:4533，enabled，Restart=always，RequiresMountsFor=/mnt/usb）
- ├─ usblinkd.service（USB 串口链路，enabled）
  ├─ wifi-watchdog.timer（OnBootSec=25，每 30s：WiFi 掉了自动重连）
- └─ usb-watchdog.timer（OnBootSec=40，每 30s：曲库盘/ Navidrome 守护）
+ ├─ usb-watchdog.timer（OnBootSec=40，每 30s：曲库盘/ Navidrome 守护）
+ └─ qqmusic-nightly.timer（每天 03:00：收藏、每日30首、扫描、收藏歌单）
 ```
 
 **故意不开机自启**：`ModemManager`（4G）保持 `masked` —— modem 固件会崩溃循环，开着拖累系统。
@@ -46,7 +47,7 @@ UUID=2835-98E8 /mnt/usb exfat-fuse defaults,nofail,x-systemd.automount,x-systemd
 | 项目 | 结果 |
 |---|---|
 | 开机耗时 | **31 秒**（原来 1 分 33 秒，因为白等了坏 U 盘 90 秒） |
-| qqmusic / navidrome / usblinkd | ✅ 全部 active + enabled |
+| qqmusic / navidrome | ✅ 全部 active + enabled |
 | 两个 watchdog.timer | ✅ active + enabled |
 | 按需挂载 | ✅ `mnt-usb.automount` active；访问后 `fuseblk` 挂上，1621 个文件 |
 | 网络 | ✅ 静态 IP `192.168.0.116` 自动恢复，外网通 |
@@ -81,7 +82,7 @@ UUID=2835-98E8 /mnt/usb exfat-fuse defaults,nofail,x-systemd.automount,x-systemd
 ```bash
 systemd-analyze                    # 开机耗时
 systemd-analyze blame | head       # 谁拖慢开机
-systemctl is-active qqmusic navidrome usblinkd mnt-usb.automount
+systemctl is-active qqmusic navidrome mnt-usb.automount
 findmnt -n -o SOURCE,FSTYPE /mnt/usb
 journalctl -u navidrome -b | grep -E 'ready|Finished scanning'
 tail -5 /var/log/usb-watchdog.log

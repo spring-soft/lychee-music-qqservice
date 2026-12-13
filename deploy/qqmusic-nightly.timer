@@ -1,0 +1,11 @@
+[Unit]
+Description=Run QQ Music nightly maintenance at 03:00
+
+[Timer]
+OnCalendar=*-*-* 03:00:00
+Persistent=true
+AccuracySec=1min
+Unit=qqmusic-nightly.service
+
+[Install]
+WantedBy=timers.target

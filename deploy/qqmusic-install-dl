@@ -1,28 +1,66 @@
 #!/bin/sh
-# 把下载好的文件"装"进 Navidrome 曲库（由 qqmusic 通过 sudo 调用，sudoers 里只放行这一个脚本）。
+# 把下载好的文件"装"进 Navidrome 曲库，或删除播放缓存（由 qqmusic 通过 sudo 调用）。
 #
 # 为什么要它：曲库在 exfat 上，挂载参数是 uid=0,gid=0,umask=022 ——
 # 所有文件都被强制成 root:root 755，改不了属主，服务用户 qqmusic 写不进去。
-# 与其改挂载参数（会影响正在跑的 Navidrome 曲库），不如留一个**只做一件事**的
-# 特权入口：只接受来自固定暂存目录的文件、只写进固定曲库目录。
+# 与其改挂载参数（会影响正在跑的 Navidrome 曲库），不如留一个只允许固定动作的
+# 特权入口：只接受来自固定暂存目录的文件、只写进两个固定曲库目录。
 set -e
 
-SRC="$1"
-NAME="$2"
+MODE="${1:-}"
+MUSIC=/mnt/usb/music
 STAGE=/opt/qqmusic/data/dl_stage
-DST="/mnt/usb/music/QQ下载"
+EMMC=/opt/qqmusic/data/emmc_cache
 
-case "$SRC" in
-    "$STAGE"/*) ;;
-    *) echo "拒绝：源文件不在 $STAGE 里" >&2; exit 2 ;;
-esac
-case "$NAME" in
-    ""|*/*|*..*|.*) echo "拒绝：文件名非法（$NAME）" >&2; exit 3 ;;
-esac
-[ -f "$SRC" ] || { echo "拒绝：源文件不存在" >&2; exit 4; }
+valid_name() {
+    case "$1" in
+        ""|*/*|*..*|.*) return 1 ;;
+        *) return 0 ;;
+    esac
+}
 
-mkdir -p "$DST"
-cp -f "$SRC" "$DST/$NAME"
-chmod 644 "$DST/$NAME"
-rm -f "$SRC"
-echo "installed: $DST/$NAME"
+target_dir() {
+    case "$1" in
+        qqdl) echo "$MUSIC/QQ下载" ;;
+        playcache) echo "$MUSIC/QQ播放缓存" ;;
+        *) return 1 ;;
+    esac
+}
+
+case "$MODE" in
+  install)
+    SRC="${2:-}"
+    NAME="${3:-}"
+    TARGET="${4:-}"
+    DST=$(target_dir "$TARGET") || { echo "拒绝：未知目标目录 $TARGET" >&2; exit 2; }
+    case "$SRC" in
+        "$STAGE"/*|"$EMMC"/*) ;;
+        *) echo "拒绝：源文件不在允许的暂存目录里" >&2; exit 3 ;;
+    esac
+    valid_name "$NAME" || { echo "拒绝：文件名非法（$NAME）" >&2; exit 4; }
+    [ -f "$SRC" ] || { echo "拒绝：源文件不存在" >&2; exit 5; }
+
+    mkdir -p "$DST"
+    cp -f "$SRC" "$DST/$NAME.part"
+    chmod 644 "$DST/$NAME.part"
+    mv -f "$DST/$NAME.part" "$DST/$NAME"
+    rm -f "$SRC"
+    echo "installed: $DST/$NAME"
+    ;;
+  remove)
+    NAME="${2:-}"
+    TARGET="${3:-}"
+    [ "$TARGET" = "playcache" ] || {
+        echo "拒绝：remove 只允许 playcache" >&2
+        exit 2
+    }
+    DST=$(target_dir "$TARGET") || { echo "拒绝：未知目标目录 $TARGET" >&2; exit 2; }
+    valid_name "$NAME" || { echo "拒绝：文件名非法（$NAME）" >&2; exit 4; }
+    rm -f -- "$DST/$NAME"
+    echo "removed: $DST/$NAME"
+    ;;
+  *)
+    echo "usage: $0 install <src> <name> <qqdl|playcache> | remove <name> <playcache>" >&2
+    exit 2
+    ;;
+esac

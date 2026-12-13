@@ -8,10 +8,18 @@
 ```
 /opt/qqmusic/
 ├── app.py            # QQ 契约层（/v1/*）
-├── player.py         # ★ 服务器端播放器（mpv 子进程 + /v1/player/*）
+├── player.py         # 服务器端播放器（mpv + /v1/player/*）
+├── download.py       # 下载、USB/eMMC 缓存、扫描
+├── bt.py             # 蓝牙扫描/连接
+├── webapp.py         # 3211 网页与 Navidrome 风格入口
+├── subsonic_api.py   # 3211 /rest/* 垫片
+├── nightly_maintenance.py
+├── sync_fav.py
+├── sync_fav_playlist.py
 ├── requirements.txt
 ├── venv/             # python3 -m venv，装在本地
-├── www/index.html    # 网页控制台（http://<机器>:3210/）
+├── www/index.html    # 3210 网页控制台
+├── wwwweb/           # 3211 网页资源
 └── data/             # 600 权限，**不进仓库**
     ├── credential.json   # QQ 扫码凭据（会过期，用 /v1/login/qr 重新扫）
     ├── player.json       # 声卡 + 音量 + Navidrome 账号
@@ -51,11 +59,9 @@ systemctl daemon-reload && systemctl enable --now qqmusic
 
 ## 部署（在开发机上）
 
-```bash
-scp app.py player.py  root@<机器>:/opt/qqmusic/
-scp www/index.html    root@<机器>:/opt/qqmusic/www/
-ssh root@<机器> 'chown -R qqmusic:qqmusic /opt/qqmusic && systemctl restart qqmusic'
-```
+当前完整部署步骤和重启范围见
+[`docs/development.md`](../../../../../docs/development.md)，
+不要在资源紧张的服务器上创建备份副本。
 
 ⚠️ 启动约 **10 秒**（要拉起 mpv 再 ping Navidrome），别用 `sleep 3` 判活。
 
@@ -66,6 +72,7 @@ curl -s localhost:3210/v1/health | head -c 200       # QQ 凭据 + 档位链
 curl -s localhost:3210/v1/player/status              # 播放器状态（mpv_ok 必须 true）
 curl -s 'localhost:3210/v1/player/play?source=qq&mode=fav&index=0&limit=5'
 curl -s 'localhost:3210/v1/player/play?source=nav&mode=starred&index=0&limit=3'
+curl -s localhost:3210/v1/cache/status
 cat /proc/asound/card0/pcm0p/sub0/hw_params          # 声卡实际格式/采样率
 ```
 

@@ -1,5 +1,14 @@
 # QQ 音乐 → ESP-Music 契约层
 
+> [!IMPORTANT]
+> 当前生产部署是 OpenStick 裸机 + systemd + venv，不是 Docker。
+> 服务器地址为 `192.168.0.116`，代码部署在 `/opt/qqmusic`。
+> 本文余下内容保留早期契约和选型过程；当前架构、部署和运维请看：
+> [系统架构](../../../../docs/architecture.md)、
+> [开发部署](../../../../docs/development.md)、
+> [运行运维](../../../../docs/operations.md)、
+> [接口](../../../../docs/api.md)。
+
 给 `E:\program\esp-music` 那个 ESP32 播放器提供"第二个音源"：在设备上搜 QQ 音乐、放 QQ 音乐的歌。
 
 部署位置：`F:\wsl\qqmusic`（和 Navidrome / Immich 那套并列）
@@ -270,7 +279,7 @@ docker run --rm python:3.13-slim python -c "import urllib.request;print(urllib.r
 |---|---|
 | 镜像构建 | ✅ `esp-music/qqmusic:1.0` |
 | 容器 | ✅ 跑在 3210，`restart: unless-stopped` |
-| 扫码登录（mobile） | ✅ `event=DONE`，凭据落盘，`musicid=1152921504874043511` |
+| 扫码登录（mobile） | ✅ `event=DONE`，凭据落盘，账号 musicid 已读到 |
 | VIP 识别 | ✅ `vip.truthy_keys` 里含 `svip` |
 | 搜索 | ✅ 周杰伦 → flac/833~1677kbps，中文按**码点**验证（`发如雪`=0x53d1 0x5982 0x96ea） |
 | **拿播放地址** | ✅ `HTTP 200`，`filename=F000...flac`，带 `vkey`，`expiration=7200` |

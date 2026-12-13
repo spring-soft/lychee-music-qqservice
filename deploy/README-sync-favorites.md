@@ -29,6 +29,28 @@ sync-fav --limit 20                   # 只处理前 20 首（调试用）
 脚本位置：`/opt/qqmusic/sync_fav.py`（仓库里是
 `server/_scratch/ref/qqservice/tools/sync_fav.py`）。
 
+### 每天 03:00 自动维护
+
+`qqmusic-nightly.timer` 每天凌晨 03:00 执行一次：
+
+1. 播放器正在播放或正在准备缓存时直接跳过，避免抢 Wi-Fi/蓝牙共享射频。
+2. 运行 `sync_fav.py --passes 2 --batch 30 --no-check`，补齐所有 QQ 收藏。
+3. 调用 `POST /v1/cache/prewarm_daily?limit=30`，把当天「每日30首」按蓝牙播放标准
+   完整下载 FLAC、内嵌封面/标签和 UTF-8 歌词，并安装到本地缓存。
+4. 调用 `POST /v1/cache/scan?wait=1`，触发 Navidrome 扫描并等待扫描真正完成。
+5. 扫描完成后运行 `sync_fav_playlist.py --name 收藏`，按 QQ 顺序重建 Navidrome
+   `收藏` 歌单。只同步收藏歌单，不创建「每日30首」歌单。
+
+```bash
+systemctl list-timers qqmusic-nightly.timer
+systemctl start qqmusic-nightly.service       # 手动跑一次
+journalctl -u qqmusic-nightly.service -n 100
+cat /opt/qqmusic/data/nightly_report.json
+```
+
+收藏同步需要只读 Navidrome SQLite。维护服务使用 `qqmusic` 用户并附加
+`navidrome` 组，数据库目录权限为 `navidrome:navidrome 750`；不要改回 700。
+
 ---
 
 ## 它做了什么（7 步）

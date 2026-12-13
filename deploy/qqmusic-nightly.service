@@ -1,0 +1,21 @@
+[Unit]
+Description=QQ Music nightly favorites, Daily 30 cache, scan and playlist sync
+After=network-online.target qqmusic.service
+Wants=network-online.target
+Requires=qqmusic.service
+
+[Service]
+Type=oneshot
+User=qqmusic
+Group=qqmusic
+SupplementaryGroups=navidrome
+WorkingDirectory=/opt/qqmusic
+Environment=QQ_DATA_DIR=/opt/qqmusic/data
+Environment=QQ_MUSIC_DIR=/mnt/usb/music
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/qqmusic/venv/bin/python /opt/qqmusic/nightly_maintenance.py --daily-limit 30
+TimeoutStartSec=6h
+UMask=0077
+Nice=10
+IOSchedulingClass=idle
+IOSchedulingPriority=7

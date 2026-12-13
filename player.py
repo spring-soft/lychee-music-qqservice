@@ -216,9 +216,9 @@ class Mpv:
             #   实测 cgroup 直接顶到 119.4M/120M（available 只剩 560K），
             #   再放歌就会开始疯狂换页。音频流码率最多 ~1MB/s，
             #   8MiB 预读 ≈ 8 秒，完全够；实测调小后 cgroup 降了 20 多 MB。
-            "--cache=yes", "--cache-secs=30",
-            "--demuxer-readahead-secs=25",
-            "--demuxer-max-bytes=24MiB", "--demuxer-max-back-bytes=4MiB",
+            "--cache=yes", "--cache-secs=10",
+            "--demuxer-readahead-secs=12",
+            "--demuxer-max-bytes=8MiB", "--demuxer-max-back-bytes=2MiB",
             "--network-timeout=20",
             f"--input-ipc-server={self.sock}",
         ]
@@ -502,6 +502,34 @@ class Nav:
             await self.http.aclose()
 
 
+async def _pactl(*args: str, timeout: float = 5.0) -> bool:
+    """异步执行 pactl，避免 PulseAudio/蓝牙异常时阻塞整个事件循环。"""
+    env = dict(os.environ)
+    env.setdefault("PULSE_SERVER", "unix:/var/run/pulse/native")
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "pactl", *args,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+            env=env,
+        )
+    except Exception as e:                                  # noqa: BLE001
+        log.warning("pactl 启动失败 %s: %s", " ".join(args), e)
+        return False
+    try:
+        rc = await asyncio.wait_for(proc.wait(), timeout)
+    except asyncio.TimeoutError:
+        with contextlib.suppress(Exception):
+            proc.kill()
+        with contextlib.suppress(Exception):
+            await proc.wait()
+        log.warning("pactl 超时: %s", " ".join(args))
+        return False
+    if rc != 0:
+        log.warning("pactl 失败(%d): %s", rc, " ".join(args))
+    return rc == 0
+
+
 # ============================================================ 播放器
 
 class Player:
@@ -542,11 +570,21 @@ class Player:
         self._next_url: str | None = None
         self._next_idx = -1
         self._vol_task: asyncio.Task | None = None
+        # PulseAudio 命令不占事件循环；音量允许连续拖动时只应用最新值。
+        self._pulse_lock = asyncio.Lock()
+        self._bt_vol_want: int | None = None
+        self._bt_vol_applied: int | None = None
+        self._bt_vol_task: asyncio.Task | None = None
         # 由 app.py 注入（QQ 那侧的取数逻辑属于 app.py，不在这里重写一遍）
         self.qq_item: Callable[[str], Awaitable[dict[str, Any]]] | None = None
         self.qq_url: Callable[[str], Awaitable[str]] | None = None
         self.qq_list: Callable[[str, int], Awaitable[tuple[str, list[dict[str, Any]]]]] | None = None
         self.qq_search: Callable[[str, int], Awaitable[list[dict[str, Any]]]] | None = None
+        self.qq_cache_lookup: Callable[[str], str | None] | None = None
+        self.qq_cache_ensure: Callable[[str, bool], Awaitable[str]] | None = None
+        self.qq_cache_progress: Callable[[str], dict[str, Any] | None] | None = None
+        self.cache_set_active: Callable[[str | None], None] | None = None
+        self._preparing_mid: str = ""
         self.mpv.on_end = self._on_end
 
     # ---- 取数/解地址 ----
@@ -630,8 +668,44 @@ class Player:
     async def _url_of(self, item: dict[str, Any]) -> str:
         if int(item.get("back") or 0) == 1:
             assert self.qq_url is not None
+            if self.audio_target == "bt":
+                if self.qq_cache_lookup is None or self.qq_cache_ensure is None:
+                    raise HTTPException(503, "蓝牙播放缓存未初始化")
+                mid = item["id"]
+                hit = self.qq_cache_lookup(mid)
+                if hit:
+                    if self.cache_set_active is not None:
+                        self.cache_set_active(mid)
+                    return hit
+
+                # 未命中时先停掉旧 A2DP 流，避免下载 Wi-Fi 干扰正在播放的歌。
+                if self.cache_set_active is not None:
+                    self.cache_set_active(None)
+                self._preparing_mid = mid
+                if self.mpv.alive:
+                    with contextlib.suppress(Exception):
+                        await self.mpv.stop()
+                await self._bt_suspend(True)
+                self.error = "正在准备蓝牙本地缓存..."
+                try:
+                    path = await self.qq_cache_ensure(mid, self.mode_key == "fav")
+                except Exception as e:                      # noqa: BLE001
+                    self.error = f"蓝牙缓存准备失败：{e}"
+                    raise HTTPException(502, self.error) from e
+                else:
+                    self.error = None
+                finally:
+                    if self._preparing_mid == mid:
+                        self._preparing_mid = ""
+                if self.cache_set_active is not None:
+                    self.cache_set_active(mid)
+                return path
+            if self.cache_set_active is not None:
+                self.cache_set_active(None)
             return await self.qq_url(item["id"])
         assert self.nav is not None
+        if self.cache_set_active is not None:
+            self.cache_set_active(None)
         return self.nav.stream_url(item["id"])
 
     # ---- 播放控制 ----
@@ -641,11 +715,20 @@ class Player:
         # ★ 先把 index 记成"要放的这首"，再去让 mpv 加载：加载失败时界面也会显示
         #   "这首放不了"，而不是停在上一次成功的曲目上（状态会跟实际脱节）。
         self.index = i
-        url = self._next_url if (self._next_idx == i and self._next_url) else await self._url_of(item)
+        can_prefetch = self.audio_target != "bt"
+        url = (self._next_url if can_prefetch and self._next_idx == i and self._next_url
+               else await self._url_of(item))
         self._next_url, self._next_idx = None, -1
         self.error = None
+        if self.audio_target == "bt":
+            # 蓝牙 sink 可能因为暂停或空闲挂起还处于 SUSPENDED；
+            # 起播前先唤醒，否则 PulseAudio 不会自动恢复输出。
+            await self._bt_suspend(False)
         try:
             await self.mpv.ensure()
+            # 新曲目必须显式取消上一首遗留的暂停状态。
+            # 切换音频设备时走 set_audio_target，不走这里，因此不会破坏“切换后保持暂停”。
+            await self.mpv.set("pause", False)
             await self.mpv.load(url)
         except Exception as e:                          # noqa: BLE001
             self.error = f"播放失败：{e}"
@@ -655,7 +738,8 @@ class Player:
         log.info("开始播放 [%d/%d] %s - %s（%s，%s）", i + 1, len(self.queue),
                  item.get("title"), item.get("artist"), item.get("suffix"),
                  "QQ" if item.get("back") else "Navidrome")
-        asyncio.create_task(self._prefetch_next())
+        if self.audio_target != "bt":
+            asyncio.create_task(self._prefetch_next())
 
     async def _prefetch_next(self) -> None:
         """提前解下一首的 URL —— 换歌时那 ~0.1s 的缝主要就耗在解地址上。"""
@@ -897,8 +981,10 @@ class Player:
             self._next_url, self._next_idx = None, -1
             if self.mpv.alive:
                 await self.mpv.stop()
+            if self.cache_set_active is not None:
+                self.cache_set_active(None)
             if self.audio_target == "bt":
-                self._bt_suspend(True)
+                await self._bt_suspend(True)
         return await self.status()
 
     async def set_pause(self, want: bool) -> dict[str, Any]:
@@ -909,7 +995,7 @@ class Player:
             raise HTTPException(409, "现在没有在放歌")
         await self.mpv.pause(want)
         if self.audio_target == "bt":
-            self._bt_suspend(want)      # 暂停=挂起蓝牙传输（灯不再闪），恢复=唤醒
+            await self._bt_suspend(want)  # 暂停=挂起蓝牙传输（灯不再闪），恢复=唤醒
         return await self.status()
 
     async def toggle(self) -> dict[str, Any]:
@@ -917,7 +1003,11 @@ class Player:
             raise HTTPException(503, "mpv 没在跑")
         if await self.mpv.get("idle-active"):
             raise HTTPException(409, "现在没有在放歌")
-        await self.mpv.pause(not bool(await self.mpv.get("pause")))
+        want = not bool(await self.mpv.get("pause"))
+        await self.mpv.pause(want)
+        if self.audio_target == "bt":
+            # 设备按键和网页都走 toggle，不能只暂停 mpv 而让 A2DP 继续推静音流。
+            await self._bt_suspend(want)
         return await self.status()
 
     async def seek(self, pos_ms: int) -> dict[str, Any]:
@@ -997,11 +1087,15 @@ class Player:
             if self.mpv.alive:
                 with contextlib.suppress(Exception):
                     await self.mpv.set("volume", 100)
-            self._set_bt_volume(self.volume)       # 绝对音量同步给音箱
-            self._bt_suspend(False)                # 确保不是挂起状态
+            self._bt_vol_want = self.volume
+            self._bt_vol_applied = None
+            await self._set_bt_volume(self.volume)  # 绝对音量同步给音箱
+            self._bt_vol_applied = self.volume
+            await self._bt_suspend(False)           # 确保不是挂起状态
         elif self.mpv.alive:
             with contextlib.suppress(Exception):
                 await self.mpv.set("volume", self.volume)
+            self._bt_vol_want = None
         self.dac_lost = False
         self.error = None
         if 0 <= idx < len(self.queue):
@@ -1010,6 +1104,8 @@ class Player:
                 await self.mpv.load(url, start_ms=pos)
                 if paused:
                     await self.mpv.pause(True)
+                    if target == "bt":
+                        await self._bt_suspend(True)
             except Exception as e:                      # noqa: BLE001
                 log.warning("切换输出后恢复播放失败: %s", e)
         return await self.status()
@@ -1025,7 +1121,7 @@ class Player:
         d = str(device or "")
         return d[len("pulse/"):] if d.startswith("pulse/") else ""
 
-    def _bt_suspend(self, on: bool) -> None:
+    async def _bt_suspend(self, on: bool) -> None:
         """暂停/停止时挂起蓝牙 sink，恢复播放时再唤醒。
 
         ★ 用户反馈（2026-11-19）：服务器暂停后音箱没声音了，但指示灯还在闪
@@ -1036,23 +1132,32 @@ class Player:
         sink = self._sink_of(self.mpv.device)
         if not sink:
             return
-        import subprocess
-        env = dict(os.environ)
-        env.setdefault("PULSE_SERVER", "unix:/var/run/pulse/native")
-        with contextlib.suppress(Exception):
-            subprocess.run(["pactl", "suspend-sink", sink, "1" if on else "0"],
-                           capture_output=True, timeout=5, env=env)
+        async with self._pulse_lock:
+            await _pactl("suspend-sink", sink, "1" if on else "0")
 
-    def _set_bt_volume(self, level: int) -> None:
+    async def _set_bt_volume(self, level: int) -> None:
         sink = self._sink_of(self.mpv.device)
         if not sink:
             return
-        import subprocess
-        env = dict(os.environ)
-        env.setdefault("PULSE_SERVER", "unix:/var/run/pulse/native")
-        with contextlib.suppress(Exception):
-            subprocess.run(["pactl", "set-sink-volume", sink, f"{max(0, min(100, level))}%"],
-                           capture_output=True, timeout=5, env=env)
+        async with self._pulse_lock:
+            await _pactl("set-sink-volume", sink, f"{max(0, min(100, level))}%")
+
+    def _schedule_bt_volume(self, level: int) -> None:
+        """连续拖动时只保留最新音量，避免堆积 pactl 子进程。"""
+        self._bt_vol_want = level
+        if self._bt_vol_task is None or self._bt_vol_task.done():
+            self._bt_vol_task = asyncio.create_task(self._bt_volume_worker())
+
+    async def _bt_volume_worker(self) -> None:
+        while True:
+            level = self._bt_vol_want
+            if (self.audio_target != "bt" or level is None
+                    or level == self._bt_vol_applied):
+                return
+            await self._set_bt_volume(level)
+            self._bt_vol_applied = level
+            if self._bt_vol_want == level:
+                return
 
     async def set_volume(self, level: int) -> dict[str, Any]:
         level = max(0, min(100, int(level)))
@@ -1061,7 +1166,7 @@ class Player:
         self.cfg["volumes"] = dict(self.volumes)
         if self.audio_target == "bt":
             # 绝对音量：mpv 不衰减，直接调音箱硬件音量
-            self._set_bt_volume(level)
+            self._schedule_bt_volume(level)
             if self.mpv.alive:
                 with contextlib.suppress(Exception):
                     await self.mpv.set("volume", 100)
@@ -1082,6 +1187,24 @@ class Player:
 
     # ---- 状态 ----
     async def status(self) -> dict[str, Any]:
+        cache_prepare: dict[str, Any] = {"active": False}
+        if self._preparing_mid:
+            cache_prepare = {
+                "active": True,
+                "mid": self._preparing_mid,
+                "state": "准备",
+                "pct": 1,
+                "download_pct": 0,
+                "bytes": 0,
+                "total": 0,
+                "title": "",
+                "note": "蓝牙播放等待缓存",
+                "storage": "",
+            }
+            if self.qq_cache_progress is not None:
+                with contextlib.suppress(Exception):
+                    cache_prepare.update(self.qq_cache_progress(self._preparing_mid) or {})
+
         st: dict[str, Any] = {
             "ok": True, "device": "server",
             "state": "stopped", "pos_ms": 0, "dur_ms": 0,
@@ -1100,12 +1223,19 @@ class Player:
             "dac": {"present": self.dac_ok, "device": self.mpv.device},
             # 音频输出目标与蓝牙状态（设备/网页显示用）
             "audio_target": self.audio_target,
+            "cache_prepare": cache_prepare,
             "bt": {"last": btmod.last(),
-                   "connected": str(self.mpv.device).startswith("alsa/bluealsa")},
+                   "connected": (
+                       self.audio_target == "bt"
+                       and str(self.mpv.device).startswith("pulse/bluez_sink.")
+                   )},
         }
         if 0 <= self.index < len(self.queue):
             st["song"] = self.queue[self.index]
             st["dur_ms"] = int(self.queue[self.index].get("dur_ms") or 0)
+        if cache_prepare.get("active"):
+            st["state"] = "preparing"
+            return st
         if self.audio_target == "dac" and not self.dac_ok:
             st["state"] = "paused"
             st["pos_ms"] = self.dac_pos_ms
@@ -1308,6 +1438,8 @@ async def player_devices() -> dict[str, Any]:
 # ============================================================ 生命周期（app.py 调）
 
 async def startup(qq_item, qq_url, qq_list, qq_search,
+                  qq_cache_lookup, qq_cache_ensure, qq_cache_progress,
+                  cache_set_active,
                   qq_modes: list[dict[str, Any]]) -> None:
     global _player, _qq_modes
     _qq_modes = qq_modes
@@ -1320,6 +1452,10 @@ async def startup(qq_item, qq_url, qq_list, qq_search,
     mpv = Mpv(SOCK_PATH, cfg["device"], int(cfg.get("volume", 80)))
     p = Player(cfg, mpv, nav)
     p.qq_item, p.qq_url, p.qq_list, p.qq_search = qq_item, qq_url, qq_list, qq_search
+    p.qq_cache_lookup = qq_cache_lookup
+    p.qq_cache_ensure = qq_cache_ensure
+    p.qq_cache_progress = qq_cache_progress
+    p.cache_set_active = cache_set_active
     _player = p
     # mpv 起不来不要让整个服务挂掉 —— /v1/* 的 QQ 契约接口还得能用
     try:
@@ -1342,11 +1478,23 @@ async def startup(qq_item, qq_url, qq_list, qq_search,
     p.start_dac_watch()
 
 
+async def maintenance_idle() -> bool:
+    """缓存迁移/Navidrome 扫描只在不播放时进行。"""
+    if _player is None or not _player.mpv.alive:
+        return True
+    try:
+        return bool(await _player.mpv.get("idle-active")) or bool(await _player.mpv.get("pause"))
+    except Exception:
+        return False
+
+
 async def shutdown() -> None:
     if _player is None:
         return
     if _player._dac_task is not None:
         _player._dac_task.cancel()
+    if _player._bt_vol_task is not None:
+        _player._bt_vol_task.cancel()
     with contextlib.suppress(Exception):
         _player.cfg["volume"] = _player.volume
         save_cfg(_player.cfg)

@@ -158,6 +158,11 @@ _state: dict[str, Any] = {
     "login_task": None,
 }
 DETAIL_TTL = 300.0
+FAV_MIDS_PATH = DATA_DIR / "qq_favorite_mids.json"
+_fav_mids: set[str] = set()
+_fav_loaded = False
+_fav_lock = asyncio.Lock()
+_daily_prewarm_lock = asyncio.Lock()
 
 
 # ----------------------------------------------------------------- 凭据
@@ -372,14 +377,22 @@ async def lifespan(app: FastAPI):
     _state["client"] = Client(credential=cred)
     set_cred(cred)
     log.info("凭据: %s", cred_state())
-    # 服务器端播放器：mpv 子进程跟着本服务一起死活（不额外多一个 daemon）
-    await player.startup(_qq_item, _qq_url, _qq_list, _qq_search, MODES)
-    # 下载入库（QQ 无损 -> /mnt/usb/music/QQ下载，带封面和 UTF-8 歌词）
-    await download.startup(_qq_resolve, _qq_meta, _qq_lyric)
+    _load_fav_snapshot()
+    # 先启动下载缓存管理器，再让播放器拿到“查缓存/准备缓存”回调。
+    await download.startup(
+        _qq_resolve, _qq_meta, _qq_lyric,
+        is_qq_favorite, player.maintenance_idle)
+    await player.startup(
+        _qq_item, _qq_url, _qq_list, _qq_search,
+        download.lookup_playback_cache, download.ensure_playback_cache,
+        download.playback_cache_progress,
+        download.set_active_playback_mid, MODES)
     cred_watch = asyncio.create_task(_cred_watch_task())
+    fav_refresh = asyncio.create_task(_fav_refresh_loop())
     try:
         yield
     finally:
+        fav_refresh.cancel()
         cred_watch.cancel()
         await download.shutdown()
         await player.shutdown()
@@ -392,6 +405,7 @@ app = FastAPI(title="ESP-Music QQ 契约层", version="1.0", lifespan=lifespan)
 app.include_router(player.router)
 # /v1/download/*（把 QQ 无损下载进 Navidrome 曲库）
 app.include_router(download.router)
+app.include_router(download.cache_router)
 # /v1/bt/*（蓝牙音箱：扫描/连接/断开；供设备端配对页用）
 app.include_router(btmod.router)
 
@@ -1030,6 +1044,174 @@ async def _fav_count() -> int | None:
         return None
 
 
+def _load_fav_snapshot() -> None:
+    global _fav_mids, _fav_loaded
+    try:
+        raw = json.loads(FAV_MIDS_PATH.read_text("utf-8"))
+        mids = raw.get("mids") if isinstance(raw, dict) else raw
+        if isinstance(mids, list):
+            _fav_mids = {str(x) for x in mids if x}
+            _fav_loaded = True
+    except Exception:
+        _fav_mids = set()
+        _fav_loaded = False
+
+
+def _save_fav_snapshot() -> None:
+    try:
+        tmp = FAV_MIDS_PATH.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"updated_at": int(time.time()),
+                                   "mids": sorted(_fav_mids)},
+                                  ensure_ascii=False), "utf-8")
+        tmp.replace(FAV_MIDS_PATH)
+    except Exception as e:                                   # noqa: BLE001
+        log.warning("收藏 mid 快照写不进去: %s", e)
+
+
+def _dump_mids(resp: Any) -> list[str]:
+    dump = resp.model_dump() if hasattr(resp, "model_dump") else {}
+    raw = None
+    for key in ("songs", "song", "list", "items", "data"):
+        value = dump.get(key)
+        if isinstance(value, list):
+            raw = value
+            break
+    mids: list[str] = []
+    for item in raw or []:
+        if isinstance(item, dict):
+            mid = item.get("mid") or item.get("songmid") or item.get("songMid")
+            if mid:
+                mids.append(str(mid))
+    return mids
+
+
+async def _refresh_fav_mids() -> None:
+    global _fav_mids, _fav_loaded
+    async with _fav_lock:
+        cred = _state.get("cred")
+        client = _state.get("client")
+        if cred is None or client is None:
+            return
+        found: set[str] = set()
+        for page in range(1, 21):
+            resp = await client.user.get_fav_song(
+                euin=cred.encrypt_uin, page=page, num=100, credential=cred)
+            page_mids = _dump_mids(resp)
+            if not page_mids:
+                break
+            found.update(page_mids)
+            if len(page_mids) < 100:
+                break
+        if found or not _fav_loaded:
+            _fav_mids = found
+            _fav_loaded = True
+            _save_fav_snapshot()
+            log.info("QQ 收藏 mid 快照已刷新：%d 首", len(_fav_mids))
+
+
+async def is_qq_favorite(mid: str) -> bool:
+    if not _fav_loaded:
+        try:
+            await _refresh_fav_mids()
+        except Exception as e:                               # noqa: BLE001
+            log.warning("首次刷新收藏 mid 失败: %s", e)
+    return str(mid) in _fav_mids
+
+
+def _mark_favorite(mid: str, on: bool) -> None:
+    global _fav_loaded
+    if on:
+        _fav_mids.add(str(mid))
+    else:
+        _fav_mids.discard(str(mid))
+    _fav_loaded = True
+    _save_fav_snapshot()
+
+
+async def _fav_refresh_loop() -> None:
+    while True:
+        try:
+            await _refresh_fav_mids()
+        except Exception as e:                               # noqa: BLE001
+            log.warning("刷新收藏 mid 失败: %s", e)
+        await asyncio.sleep(600)
+
+
+@app.post("/v1/cache/prewarm_daily")
+async def cache_prewarm_daily(limit: int = Query(30, ge=1, le=100),
+                              dry_run: int = Query(0)) -> dict[str, Any]:
+    """把当天「每日30首」按蓝牙播放标准完整缓存到本地。
+
+    这是内部接口，给凌晨维护任务调用。它不启动播放，只走
+    ensure_playback_cache：FLAC、内嵌封面/标签、UTF-8 歌词和本地安装全部完成
+    后才处理下一首。有人在播放时默认跳过，避免抢 Wi-Fi/蓝牙共享射频。
+    """
+    if _daily_prewarm_lock.locked():
+        raise HTTPException(409, "每日缓存任务已经在运行")
+
+    async with _daily_prewarm_lock:
+        cache = await download.cache_status()
+        if not dry_run and not cache.get("usb", {}).get("mounted"):
+            return {"ok": True, "skipped": "usb_offline", "items": []}
+        if not dry_run and not await player.maintenance_idle():
+            return {"ok": True, "skipped": "player_busy", "items": []}
+
+        label, items = await _qq_list("daily", limit, 1)
+        seen: set[str] = set()
+        rows: list[dict[str, Any]] = []
+        ok_count = 0
+
+        for idx, item in enumerate(items, 1):
+            mid = str(item.get("id") or "")
+            if not mid or mid in seen:
+                continue
+            seen.add(mid)
+            favorite = await is_qq_favorite(mid)
+            row = {
+                "id": mid,
+                "title": item.get("title") or "",
+                "artist": item.get("artist") or "",
+                "favorite": favorite,
+                "ok": False,
+            }
+            rows.append(row)
+            if dry_run:
+                row["ok"] = True
+                ok_count += 1
+                continue
+            if not await player.maintenance_idle():
+                return {
+                    "ok": True,
+                    "label": label,
+                    "skipped": "player_started",
+                    "count": len(rows),
+                    "cached": ok_count,
+                    "items": rows,
+                }
+            try:
+                path = await download.ensure_playback_cache(mid, favorite)
+                row["ok"] = True
+                row["file"] = path
+                ok_count += 1
+                log.warning("每日30首预缓存 %d/%d：%s - %s（%s）",
+                            idx, len(items), row["artist"], row["title"],
+                            "收藏" if favorite else "播放缓存")
+            except Exception as e:                           # noqa: BLE001
+                row["error"] = f"{type(e).__name__}: {e}"[:180]
+                log.warning("每日30首预缓存失败 %s - %s：%s",
+                            row["artist"], row["title"], row["error"])
+
+        return {
+            "ok": ok_count == len(rows),
+            "label": label,
+            "dry_run": bool(dry_run),
+            "count": len(rows),
+            "cached": ok_count,
+            "failed": len(rows) - ok_count,
+            "items": rows,
+        }
+
+
 @app.post("/v1/favorite")
 async def favorite(id: str = Query(...), on: int = Query(1)) -> dict[str, Any]:
     """把一首歌**加入** QQ 账号的「我喜欢」。
@@ -1061,6 +1243,8 @@ async def favorite(id: str = Query(...), on: int = Query(1)) -> dict[str, Any]:
         removed = (before is not None and after is not None and after < before)
         log.warning("取消「我喜欢」: mid=%s song_id=%s type=%s 上游回=%s 收藏数 %s -> %s (确定删除=%s)",
                     id, raw_id, stype, ok, before, after, removed)
+        if ok and removed:
+            _mark_favorite(id, False)
         return {
             "ok": bool(ok),
             "on": 0,
@@ -1094,6 +1278,8 @@ async def favorite(id: str = Query(...), on: int = Query(1)) -> dict[str, Any]:
 
     log.warning("写回「我喜欢」: mid=%s song_id=%s type=%s 上游回=%s 收藏数 %s -> %s (确定新增=%s)",
                 id, raw_id, stype, ok, before, after, added)
+    if ok and added:
+        _mark_favorite(id, True)
     return {
         "ok": bool(ok),
         "on": True,

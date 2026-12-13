@@ -1,0 +1,7 @@
+# Merge this section into /etc/navidrome/navidrome.toml.
+# qqmusic triggers /rest/startScan only after playback and cache work are idle.
+[Scanner]
+Enabled = false
+ScanOnStartup = false
+WatcherWait = "0s"
+Schedule = "0"

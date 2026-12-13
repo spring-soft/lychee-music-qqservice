@@ -27,6 +27,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 import secrets
 import sqlite3
@@ -37,9 +38,30 @@ import urllib.request
 
 NAV = "http://127.0.0.1:4533"
 QQ = "http://127.0.0.1:3210"
-USER, PASS = "665858hjn", "20120220hjn"
 DB = "/var/lib/navidrome/navidrome.db"
 DEFAULT_NAME = "收藏"
+PLAYER_CFG = os.environ.get("QQ_PLAYER_CFG", "/opt/qqmusic/data/player.json")
+
+
+def _load_nav_auth() -> tuple[str, str]:
+    user = os.environ.get("QQ_NAV_USER", "").strip()
+    password = os.environ.get("QQ_NAV_PASS", "").strip()
+    if user and password:
+        return user, password
+    try:
+        with open(PLAYER_CFG, encoding="utf-8") as f:
+            cfg = json.load(f)
+        nav = cfg.get("nav") or {}
+        user = str(nav.get("user") or "").strip()
+        password = str(nav.get("password") or "").strip()
+    except Exception as e:                                  # noqa: BLE001
+        raise RuntimeError(f"读取 Navidrome 账号失败: {PLAYER_CFG}: {e}") from e
+    if not user or not password:
+        raise RuntimeError("Navidrome 账号未配置：player.json 的 nav.user/password")
+    return user, password
+
+
+USER, PASS = _load_nav_auth()
 
 
 def log(*a):

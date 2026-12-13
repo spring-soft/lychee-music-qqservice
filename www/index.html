@@ -462,7 +462,10 @@ function playItem(it){
 /* ---------------- 事件 ---------------- */
 $('play').onclick = function(){
   if (!S.stat || !S.stat.song || !S.stat.song.id) return;
-  cmd('/v1/player/toggle');
+  /* 目标状态接口是幂等的：请求超时后重发不会反向切一次。 */
+  if (S.stat.state === 'playing') cmd('/v1/player/pause');
+  else if (S.stat.state === 'paused') cmd('/v1/player/resume');
+  else cmd('/v1/player/toggle');
 };
 $('prev').onclick = function(){ cmd('/v1/player/prev'); };
 $('next').onclick = function(){ cmd('/v1/player/next'); };

@@ -20,6 +20,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import re
@@ -120,14 +121,9 @@ def device_info(addr: str) -> dict[str, Any]:
 
 
 def _pcm_exists(addr: str) -> bool:
-    """bluealsa 里有没有这个设备的 A2DP 输出。出现 = 真的可以出声了。"""
-    key = "dev_" + addr.replace(":", "_").upper()
-    try:
-        out = subprocess.run(["bluealsa-cli", "list-pcms"],
-                             capture_output=True, text=True, timeout=8).stdout
-    except Exception:                                       # noqa: BLE001
-        return False
-    return key in (out or "") and "a2dpsrc" in (out or "")
+    """PulseAudio 里有没有这个设备的 A2DP sink。"""
+    sink = "bluez_sink." + addr.replace(":", "_").upper() + ".a2dp_sink"
+    return sink in _sh(["pactl", "list", "short", "sinks"])
 
 
 # ------------------------------------------------------------------ 对外动作
@@ -140,6 +136,28 @@ def _sh(args: list[str]) -> str:
         return subprocess.run(args, capture_output=True, text=True, timeout=10, env=env).stdout
     except Exception:                                       # noqa: BLE001
         return ""
+
+
+async def _sh_async(args: list[str], timeout: float = 10.0) -> str:
+    """异步版 _sh：连接流程里调用，避免 pactl 阻塞事件循环。"""
+    env = dict(os.environ)
+    env.setdefault("PULSE_SERVER", "unix:/var/run/pulse/native")
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *args, stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL, env=env,
+        )
+    except Exception:                                       # noqa: BLE001
+        return ""
+    try:
+        out, _ = await asyncio.wait_for(proc.communicate(), timeout)
+    except asyncio.TimeoutError:
+        with contextlib.suppress(Exception):
+            proc.kill()
+        with contextlib.suppress(Exception):
+            await proc.wait()
+        return ""
+    return out.decode("utf-8", "replace")
 
 
 def status() -> dict[str, Any]:
@@ -166,7 +184,7 @@ async def connect(addr: str | None = None, wait_s: float = 15.0) -> dict[str, An
     loop = asyncio.get_running_loop()
     _rc, txt = await loop.run_in_executor(None, lambda: _run(["connect", addr], 30))
     log_txt = txt.strip().splitlines()[-1] if txt.strip() else ""
-    info = device_info(addr)
+    info = await loop.run_in_executor(None, device_info, addr)
     if not info.get("connected"):
         raise HTTPException(502, f"连不上蓝牙音箱（{info.get('name') or addr}）：{log_txt[:80]}")
     # 等 PulseAudio 建出 bluez sink（通常 1~5 秒），然后把它设成默认、硬件音量 100%
@@ -177,26 +195,28 @@ async def connect(addr: str | None = None, wait_s: float = 15.0) -> dict[str, An
     sink = "bluez_sink." + addr.replace(":", "_").upper() + ".a2dp_sink"
     card = "bluez_card." + addr.replace(":", "_").upper()
     t0 = time.time()
+    sink_ready = False
     while time.time() - t0 < wait_s:
-        r = _sh(["pactl", "list", "short", "sinks"])
+        r = await _sh_async(["pactl", "list", "short", "sinks"])
         if sink in r:
+            sink_ready = True
             break
         await asyncio.sleep(0.5)
-    _sh(["pactl", "set-default-sink", sink])
-    _sh(["pactl", "set-sink-mute", sink, "0"])
+    await _sh_async(["pactl", "set-default-sink", sink])
+    await _sh_async(["pactl", "set-sink-mute", sink, "0"])
     # ★ 蓝牙端口延迟补偿 250ms（实测解决"播放一卡一卡"的关键）：
     #   PA 对蓝牙 sink 的默认缓冲只有 ~42ms，WiFi/蓝牙共存造成的几十毫秒空口
     #   停顿就直接欠载 → 卡顿。把这个偏移调大后 PA 会多缓存，实测 60 秒 0 欠载。
     #   ⚠️ pactl 的偏移不随 PA 重启保留，所以每次连接都要重设一次（这里做），
     #      另外还有 bt-latency.timer 每 30 秒兜底（provision 重启后也能补上）。
-    _sh(["pactl", "set-port-latency-offset", card, "speaker-output", "250000"])
-    _sh(["pactl", "set-sink-mute", sink, "0"])
+    await _sh_async(["pactl", "set-port-latency-offset", card, "speaker-output", "250000"])
+    await _sh_async(["pactl", "set-sink-mute", sink, "0"])
     # 音量不在这里定死：player.py 会按"绝对音量同步"把当前音量设给音箱
     st["last_addr"] = addr
     st["last_name"] = info.get("name") or st.get("last_name") or ""
     _save(st)
     return {"addr": addr, "name": info.get("name") or "", "device": alsa_device(addr),
-            "pcm": _pcm_exists(addr)}
+            "pcm": sink_ready}
 
 
 async def disconnect() -> dict[str, Any]:

@@ -251,8 +251,19 @@ def backfill_lyrics(favs: list[dict]) -> tuple[int, list[dict]]:
             no_lyrics.append({"file": fn, "why": "QQ 无歌词"})
             continue
         data = txt.replace("\r\n", "\n").replace("\r", "\n").lstrip("\ufeff").encode("utf-8")
-        lrc.write_bytes(data)
-        added += 1
+        stage = DATA / "dl_stage"
+        stage.mkdir(parents=True, exist_ok=True)
+        staged_lrc = stage / lrc.name
+        staged_lrc.write_bytes(data)
+        p = subprocess.run(
+            ["sudo", "-n", "/usr/local/bin/qqmusic-install-dl",
+             "install", str(staged_lrc), lrc.name, "qqdl"],
+            capture_output=True, text=True, timeout=30)
+        staged_lrc.unlink(missing_ok=True)
+        if p.returncode != 0:
+            no_lyrics.append({"file": fn, "why": "歌词写入曲库失败"})
+        else:
+            added += 1
     log("  补歌词: 新增 %d 首，缺 %d 首" % (added, len(no_lyrics)))
     return added, no_lyrics
 

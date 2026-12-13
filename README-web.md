@@ -30,7 +30,7 @@ mkdir -p /opt/qqmusic/wwwweb
 # 上传 webapp.py subsonic_api.py websession.py guard.py wwwweb/* 到 /opt/qqmusic/
 cp deploy/qqweb.socket deploy/qqweb.service /etc/systemd/system/
 cat > /opt/qqmusic/data/web.json <<'JSON'
-{"user": "665858hjn", "password": "<强密码>", "star_write": true}
+{"user": "<Navidrome 用户>", "password": "<强密码>", "star_write": true}
 JSON
 chmod 600 /opt/qqmusic/data/web.json
 chown -R qqmusic:qqmusic /opt/qqmusic
